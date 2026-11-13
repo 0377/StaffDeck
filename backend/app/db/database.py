@@ -2413,6 +2413,9 @@ def _split_document_backed_knowledge_bases(conn, tables: set[str]) -> None:
         ).mappings().first()
         if not source:
             continue
+        # Explicit multi-document collections must retain their bindings across startup migrations.
+        if _json_object(source.get("metadata_json")).get("preserve_document_collection"):
+            continue
         documents = conn.execute(
             text(
                 """
