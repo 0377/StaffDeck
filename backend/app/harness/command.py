@@ -581,7 +581,8 @@ def _write_srt_settings(
     runtime_root = _bundled_runtime_root()
     if runtime_root is not None:
         allow_read.append(str(runtime_root))
-    allow_write = ["."]
+    # 技能脚本的cwd在包内tools目录，允许写入的边界始终是整个当前任务目录。
+    allow_write = [str(workspace.resolve())]
     if sandbox_temp is not None:
         resolved_temp = str(sandbox_temp.resolve(strict=True))
         allow_read.append(resolved_temp)

@@ -52,3 +52,24 @@ class EventLog:
             except Exception:
                 logger.exception("event_sink 调用失败 event_type=%s", event_type)
         return event
+
+    def record_checkpoint(
+        self,
+        tenant_id: str,
+        session_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        identity: Any = None,
+    ) -> AgentEvent:
+        """持久化执行进度；不得让日志写入影响主执行事务。"""
+        from staffdeck_harness.runtime.services import runtime_services
+        # 每条进度使用新事务，避免 SQLite 旧读快照升级写事务失败后污染主会话。
+        # 同时保留事件推送和轮次身份，主执行状态仍由原事务负责提交。
+        with runtime_services(self.db).session(identity, purpose="trace") as trace_db:
+            log = EventLog(trace_db, event_sink=self._event_sink)
+            log.bind_turn(self._turn_id, self._client_turn_id)
+            log.execution_engine = self.execution_engine
+            event = log.record(tenant_id, session_id, event_type, payload)
+            trace_db.commit()
+            return event

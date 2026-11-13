@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from sqlalchemy.pool import StaticPool
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, select
 
+from app.db.models import AgentEvent, ChatSession
 from app.observability.event_log import EventLog
+from staffdeck_harness.runtime.services import LocalRuntimeServices
 
 
 def _test_db() -> Session:
@@ -69,3 +71,25 @@ def test_event_sink_exception_does_not_propagate() -> None:
             {"reply": "ok"},
         )
     assert event.event_type == "step_result"
+
+
+def test_checkpoint_is_visible_without_flushing_main_session(tmp_path) -> None:
+    engine = create_engine(f"sqlite:///{tmp_path / 'events.db'}")
+    SQLModel.metadata.create_all(engine)
+    received = []
+    with Session(engine) as db:
+        db.info["staffdeck_runtime_services"] = LocalRuntimeServices(db)
+        pending = ChatSession(id="pending", tenant_id="tenant")
+        db.add(pending)
+        events = EventLog(db, event_sink=lambda kind, payload: received.append((kind, payload)))
+        events.bind_turn("turn", "client")
+        events.execution_engine = "harness_v3"
+        events.record_checkpoint("tenant", "session", "progress", {"phase": "running"})
+        assert pending in db.new
+        with Session(engine) as reader:
+            assert reader.get(ChatSession, "pending") is None
+            row = reader.exec(select(AgentEvent)).one()
+            assert row.payload_json["turn_id"] == "turn"
+            assert row.payload_json["client_turn_id"] == "client"
+            assert row.payload_json["execution_engine"] == "harness_v3"
+    assert received[0][0] == "progress"

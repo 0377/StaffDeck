@@ -1128,23 +1128,27 @@ class TurnCoordinator:
             self.active_run_id = run.id
             self.db.commit()
 
-            def trace(event_type: str, payload: dict[str, Any]) -> None:
-                self.events.record(
-                    request.tenant_id,
-                    session.id,
-                    event_type,
-                    {
-                        **payload,
-                        "task_frame_id": row.task_id,
-                        "harness_run_id": run.id,
-                        "agent_loop_id": agent_loop.id,
-                        "execution_engine": "harness_v3",
-                    },
+            from staffdeck_harness.runtime.services import execution_identity
+            trace_identity = execution_identity(request, session)
+            trace_tenant, trace_session = request.tenant_id, session.id
+            trace_task, trace_run, trace_loop = row.task_id, run.id, agent_loop.id
+
+            def trace(
+                event_type: str,
+                payload: dict[str, Any],
+                *,
+                _trace_context: tuple[Any, ...] = (
+                    trace_identity, trace_tenant, trace_session, trace_task, trace_run, trace_loop,
+                ),
+            ) -> None:
+                identity, tenant_id, session_id, task_id, run_id, loop_id = _trace_context
+                # 能力线程会独立提交回执，进度事件不能用主会话的旧 SQLite 读快照写入。
+                self.events.record_checkpoint(
+                    tenant_id, session_id, event_type,
+                    {**payload, "task_frame_id": task_id, "harness_run_id": run_id,
+                     "agent_loop_id": loop_id, "execution_engine": "harness_v3"},
+                    identity=identity,
                 )
-                # Harness runs execute outside the response generator. Commit
-                # each trace checkpoint so the stream relay can expose the
-                # running TaskFrame instead of revealing it only at the end.
-                self.db.commit()
 
             result = self.task_agent.run(
                 requirement,
@@ -1449,25 +1453,30 @@ class TurnCoordinator:
         request: ChatTurnRequest,
         session: ChatSession,
     ) -> bool:
+        from sqlalchemy import inspect
+        from staffdeck_harness.runtime.services import execution_identity, runtime_services
+
+        # 取消查询不能触发主会话 autoflush，否则会在模型等待期间持有 SQLite 写锁。
+        # ORM 主键可能已过期，从持久化身份读取，避免隐式刷新主事务。
+        state = inspect(session, raiseerr=False)
+        session_id = state.identity[0] if state is not None and state.identity else session.id
         user_message_id = str(self.user_message_id or "").strip()
         client_turn_id = str(request.client_turn_id or "").strip()
-        return bool(
-            user_message_id
-            and is_chat_turn_cancelled(
-                session.id,
-                user_message_id,
-                db=self.db,
-                identity_kind="message",
+        services = runtime_services(self.db)
+        identity = getattr(request, "_trusted_execution", None)
+        with services.session(identity, purpose="cancellation") as fresh:
+            # 身份校验也读取新事务，避免主会话过期属性触发自动 flush。
+            if identity is not None:
+                current = fresh.get(ChatSession, session_id)
+                if current is None:
+                    return True
+                execution_identity(request, current)
+            return any(
+                turn_id and is_chat_turn_cancelled(
+                    session_id, turn_id, db=fresh, identity_kind=kind,
+                )
+                for kind, turn_id in (("message", user_message_id), ("client", client_turn_id))
             )
-        ) or bool(
-            client_turn_id
-            and is_chat_turn_cancelled(
-                session.id,
-                client_turn_id,
-                db=self.db,
-                identity_kind="client",
-            )
-        )
 
     def _raise_if_cancelled(
         self,

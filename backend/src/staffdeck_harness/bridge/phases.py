@@ -78,8 +78,11 @@ class EnginePhaseRunner:
         self.deadline_monotonic = deadline_monotonic
 
     def prompt(self, *, phase: str, model_config: Any, system_text: str, user_text: str, engine_session: str, on_text: Callable[[str], None] | None = None) -> str:
+        from staffdeck_harness.bridge.model_snapshot import model_config_snapshot
         from staffdeck_harness.bridge.task_agent import IdlePhaseHost
 
+        # 网关在工作线程读取配置，不能通过过期 ORM 对象访问主执行事务。
+        model_config = model_config_snapshot(model_config)
         host = PhaseHost(model_config=model_config, trace=self.trace, phase=phase, image_payloads=self.image_payloads)
         self.runtime.registry.rebind(self.pooled.token, host, None)
         started = time.monotonic()

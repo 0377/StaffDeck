@@ -616,6 +616,8 @@ def test_srt_protects_frozen_default_database_without_blocking_workspace(
     assert str(data_root / "network.json") in deny_read
     assert str(data_root / "connector-locks") in deny_read
     assert filesystem["allowRead"] == [str(workspace)]
+    # Skill scripts run below the task root, so writes must use an absolute task boundary.
+    assert filesystem["allowWrite"] == [str(workspace.resolve())]
 
 
 def test_srt_process_uses_private_short_temporary_directory(

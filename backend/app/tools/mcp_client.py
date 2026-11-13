@@ -577,6 +577,7 @@ class _HttpSession(_MCPSession):
         self._client: httpx.Client | None = None
         self._next_id = 0
         self._session_id: str | None = None
+        self._protocol_version: str | None = None
 
     def __enter__(self) -> "_HttpSession":
         self._client = httpx.Client(timeout=self.timeout_seconds)
@@ -584,6 +585,9 @@ class _HttpSession(_MCPSession):
 
     def __exit__(self, *exc: Any) -> None:
         if self._client is not None:
+            if self.config.get("close_session") and self._session_id:
+                with suppress(Exception):
+                    self._client.delete(self._endpoint(), headers=self._headers(), timeout=3)
             with suppress(Exception):
                 self._client.close()
             self._client = None
@@ -601,6 +605,8 @@ class _HttpSession(_MCPSession):
             "Content-Type": "application/json",
             **{str(k): str(v) for k, v in raw.items()},
         }
+        if self._protocol_version:
+            headers["MCP-Protocol-Version"] = self._protocol_version
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
         return headers
@@ -625,7 +631,13 @@ class _HttpSession(_MCPSession):
         if not isinstance(body, dict):
             raise MCPClientError("HTTP MCP 返回内容不是 JSON-RPC object。")
         _raise_json_rpc_error(body)
-        return body.get("result")
+        result = body.get("result")
+        if method == "initialize" and self.config.get("protocol_version"):
+            version = result.get("protocolVersion") if isinstance(result, dict) else None
+            if version not in {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}:
+                raise MCPClientError("MCP协议版本无法协商。")
+            self._protocol_version = version
+        return result
 
     def _notify(self, method: str, params: dict[str, Any]) -> None:
         client = self._require_client()
@@ -799,7 +811,7 @@ def _initialize_params(config: dict[str, Any] | None = None) -> dict[str, Any]:
     if str((config or {}).get("apps_mode") or "disabled") == "auto":
         capabilities["extensions"] = {MCP_APPS_EXTENSION_ID: {}}
     return {
-        "protocolVersion": "2024-11-05",
+        "protocolVersion": str((config or {}).get("protocol_version") or "2024-11-05"),
         "capabilities": capabilities,
         "clientInfo": {"name": "StaffDeck", "version": "0.1.0"},
     }

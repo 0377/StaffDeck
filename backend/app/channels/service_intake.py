@@ -199,6 +199,10 @@ def claim_staged_inbound(event_id: str, *, db_engine=None) -> bool:
                 ChannelInboundEvent.id == event_id,
                 ChannelInboundEvent.channel.in_({"feishu", "wecom", "dingtalk", "wechat_kf"}),
                 ChannelInboundEvent.status == "received",
+                or_(
+                    ChannelInboundEvent.processor_lease_expires_at.is_(None),
+                    ChannelInboundEvent.processor_lease_expires_at <= utc_now(),
+                ),
             )
             .values(
                 status="processing",
@@ -218,6 +222,7 @@ def _finish_owned_inbound(
     status: str,
     error: str | None = None,
     processed: bool = False,
+    retry_after_seconds: float = 0,
 ) -> bool:
     """Finish/release an inbound event only while this process still owns its lease."""
     values = {
@@ -227,6 +232,9 @@ def _finish_owned_inbound(
         "processor_lease_expires_at": None,
         "updated_at": utc_now(),
     }
+    # received 的租约期限仅表示下次重试时间，不代表仍有执行者持锁。
+    if status == "received" and retry_after_seconds > 0:
+        values["processor_lease_expires_at"] = utc_now() + timedelta(seconds=retry_after_seconds)
     if processed:
         values["processed_at"] = utc_now()
     result = db.exec(
@@ -500,20 +508,34 @@ def _stage_notice(
     delivery_target = dict(target)
     if final_for_event:
         delivery_target["reaction_final"] = True
-    db.add(
-        ChannelDelivery(
-            tenant_id=binding.tenant_id,
-            binding_id=binding.id,
-            session_id=f"conv:{external_conv_id}",
-            message_id=None,
-            target_json=delivery_target,
-            kind="notice",
-            text=text,
-            status="pending",
-            next_attempt_at=utc_now(),
-            idempotency_key=idempotency_key or new_id("chnotice"),
-        )
+    notice_key = idempotency_key or new_id("chnotice")
+    if db.exec(select(ChannelDelivery).where(
+        ChannelDelivery.idempotency_key == notice_key
+    )).first() is not None:
+        return
+    delivery = ChannelDelivery(
+        tenant_id=binding.tenant_id,
+        binding_id=binding.id,
+        session_id=f"conv:{external_conv_id}",
+        message_id=None,
+        target_json=delivery_target,
+        kind="notice",
+        text=text,
+        status="pending",
+        next_attempt_at=utc_now(),
+        idempotency_key=notice_key,
     )
+    try:
+        # 重试同一入站事件只允许一条通知；并发插入时由数据库唯一键最终裁决。
+        with db.begin_nested():
+            db.add(delivery)
+            db.flush()
+    except IntegrityError:
+        if db.exec(select(ChannelDelivery).where(
+            ChannelDelivery.idempotency_key == notice_key
+        )).first() is None:
+            raise
+
 
 
 _NEGATIVE_NAME_CACHE_TTL = 300  # 5 minutes
@@ -1685,18 +1707,21 @@ def _process_inbound(
                 )
                 trace_streamer.start()
             try:
+                from staffdeck_harness.runtime.services import execution_identity, runtime_services
+                span_services = runtime_services(db)
+                span_identity = execution_identity(request, chat_session)
+                span_tenant_id, span_client_id = binding.tenant_id, inbound.event_id
+
                 def persist_span(event_type: str, payload: dict[str, object]) -> None:
+                    # 模型工作线程的 span 使用独立事务，禁止跨线程复用入站处理会话。
                     event_payload = dict(payload)
-                    event_payload.setdefault("client_turn_id", inbound.event_id)
-                    db.add(
-                        AgentEvent(
-                            tenant_id=binding.tenant_id,
-                            session_id=session_id,
-                            event_type=event_type,
-                            payload_json=event_payload,
-                        )
-                    )
-                    db.commit()
+                    event_payload.setdefault("client_turn_id", span_client_id)
+                    with span_services.session(span_identity, purpose="trace") as span_db:
+                        span_db.add(AgentEvent(
+                            tenant_id=span_tenant_id, session_id=session_id,
+                            event_type=event_type, payload_json=event_payload,
+                        ))
+                        span_db.commit()
 
                 with bind_span_sink(persist_span):
                     event_sink = trace_streamer.on_event if trace_streamer else None
@@ -1762,6 +1787,11 @@ def _process_inbound(
                 "HARNESS_TURN_CONFLICT",
                 "HARNESS_SESSION_BUSY",
             }:
+                # 忙碌请求尚未进入执行，不留下悬空的企微思考流。
+                if stream_sink is not None:
+                    abort_stream = getattr(stream_sink, "abort", None)
+                    if callable(abort_stream):
+                        abort_stream()
                 # This is a retryable admission failure, not a completed
                 # channel turn. Persist an explicit terminal notice for this
                 # delivery (which also removes the processing reaction), then
@@ -1771,6 +1801,7 @@ def _process_inbound(
                     event_id,
                     status="received",
                     error=response_reply[:500],
+                    retry_after_seconds=15,
                 ):
                     _stage_notice(
                         db,
@@ -1892,6 +1923,8 @@ def _process_claimed_staged_inbound(event_pk: str, *, db_engine=None) -> bool:
                 if not turn_message:
                     event.status = "received"
                     event.processor_run_id = None
+                    # 未进入用户轮次的异常退回不能沿用执行租约，否则会误等整段租期。
+                    event.processor_lease_expires_at = None
                 elif _turn_reply_exists(db, binding, turn_message):
                     event.status = "done"
                     event.error = None
@@ -1933,6 +1966,10 @@ def run_staged_inbound_daemon(
                             {"feishu", "wecom", "dingtalk", "wechat_kf"}
                         ),
                         ChannelInboundEvent.status == "received",
+                        or_(
+                            ChannelInboundEvent.processor_lease_expires_at.is_(None),
+                            ChannelInboundEvent.processor_lease_expires_at <= utc_now(),
+                        ),
                     )
                     .order_by(ChannelInboundEvent.created_at)
                     .limit(20)

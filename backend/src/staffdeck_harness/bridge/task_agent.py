@@ -334,6 +334,10 @@ class HarnessV3TaskAgent:
         step_timeout_seconds: int | None = None,
         checkpoint: dict[str, Any] | None = None,
     ) -> TaskExecutionResult:
+        from staffdeck_harness.bridge.model_snapshot import model_config_snapshot
+
+        # SOP 网关与规划阶段遵守相同的跨线程配置边界。
+        model_config = model_config_snapshot(model_config)
         base_trace = trace_sink or self.trace_sink or (lambda *_: None)
         t = self.turn
         from staffdeck_harness.runtime.execution_context import ExecutionContext

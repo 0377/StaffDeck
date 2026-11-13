@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy import delete, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session, select
 
 from app.core.harness_session_lock import HarnessSessionBusy
@@ -83,14 +84,26 @@ class HarnessSessionLeaseStore:
     def release(self, lease: HarnessSessionLeaseToken | None) -> None:
         if lease is None:
             return
-        self.db.rollback()
-        self.db.exec(
-            delete(HarnessSessionLeaseRecord).where(
-                HarnessSessionLeaseRecord.id == lease.record_id,
-                HarnessSessionLeaseRecord.lease_owner == lease.lease_owner,
-            )
-        )
-        self.db.commit()
+        # 完成回执已持久化后，渠道投递也可能短暂占用 SQLite 写锁。
+        # 每次失败都回滚并开启新事务；仍按原 owner 释放，禁止误删接替者的租约。
+        for attempt in range(7):
+            self.db.rollback()
+            try:
+                self.db.exec(
+                    delete(HarnessSessionLeaseRecord).where(
+                        HarnessSessionLeaseRecord.id == lease.record_id,
+                        HarnessSessionLeaseRecord.tenant_id == lease.tenant_id,
+                        HarnessSessionLeaseRecord.session_id == lease.session_id,
+                        HarnessSessionLeaseRecord.lease_owner == lease.lease_owner,
+                    )
+                )
+                self.db.commit()
+                return
+            except OperationalError as exc:
+                self.db.rollback()
+                if "locked" not in str(exc.orig).lower() or attempt == 6:
+                    raise
+                time.sleep(min(0.05 * (2 ** attempt), 0.8))
 
     def _take_expired(
         self,
