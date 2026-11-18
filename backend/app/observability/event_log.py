@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from time import monotonic, sleep
 from collections.abc import Callable
 from typing import Any
 
 from sqlmodel import Session
+from sqlalchemy.exc import OperationalError
 
 from app.db.models import AgentEvent
 
@@ -61,15 +64,39 @@ class EventLog:
         payload: dict[str, Any],
         *,
         identity: Any = None,
+        services: Any = None,
     ) -> AgentEvent:
         """持久化执行进度；不得让日志写入影响主执行事务。"""
         from staffdeck_harness.runtime.services import runtime_services
         # 每条进度使用新事务，避免 SQLite 旧读快照升级写事务失败后污染主会话。
         # 同时保留事件推送和轮次身份，主执行状态仍由原事务负责提交。
-        with runtime_services(self.db).session(identity, purpose="trace") as trace_db:
-            log = EventLog(trace_db, event_sink=self._event_sink)
-            log.bind_turn(self._turn_id, self._client_turn_id)
-            log.execution_engine = self.execution_engine
-            event = log.record(tenant_id, session_id, event_type, payload)
-            trace_db.commit()
-            return event
+        services = services if services is not None else runtime_services(self.db)
+        deadline = monotonic() + 2.0
+        delay = 0.025
+        while True:
+            try:
+                with services.session(identity, purpose="trace") as trace_db:
+                    # 成功提交后才推送，锁重试不会产生重复进度通知。
+                    log = EventLog(trace_db)
+                    log.bind_turn(self._turn_id, self._client_turn_id)
+                    log.execution_engine = self.execution_engine
+                    event = log.record(tenant_id, session_id, event_type, payload)
+                    trace_db.commit()
+                    trace_db.refresh(event)
+                    trace_db.expunge(event)
+                if self._event_sink is not None:
+                    try:
+                        self._event_sink(event_type, event.payload_json)
+                    except Exception:
+                        logger.exception("event_sink 调用失败 event_type=%s", event_type)
+                return event
+            except OperationalError as exc:
+                # 仅重试 SQLite 的短暂锁冲突，且每次都已关闭失败事务。
+                # 不吞掉其他数据库错误，也不重放业务操作。
+                code = getattr(exc.orig, "sqlite_errorcode", 0)
+                if (not isinstance(exc.orig, sqlite3.Error)
+                        or (code & 0xFF) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                        or monotonic() >= deadline):
+                    raise
+                sleep(delay)
+                delay = min(delay * 2, 0.2)

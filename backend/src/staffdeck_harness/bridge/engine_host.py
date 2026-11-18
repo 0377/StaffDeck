@@ -195,13 +195,13 @@ class HarnessV3Engine(TurnCoordinator):
 
         def trace(event: str, payload: dict[str, Any]) -> None:
             from app.observability.event_log import EventLog
-            with services.session(identity, purpose="trace") as trace_db:
-                events = EventLog(trace_db)
-                events.execution_engine = "harness_v3"
-                if turn_id:
-                    events.bind_turn(turn_id, client_turn_id)
-                events.record(tenant_id, session_id, event, payload)
-                trace_db.commit()
+            events = EventLog(self.db)
+            events.execution_engine = "harness_v3"
+            if turn_id:
+                events.bind_turn(turn_id, client_turn_id)
+            events.record_checkpoint(
+                tenant_id, session_id, event, payload, identity=identity, services=services,
+            )
 
         return EnginePhaseRunner(self.runtime, pooled, tenant_id=request.tenant_id, session_id=session.id, trace=trace, cancelled=lambda: self._is_cancelled(request, session), image_payloads=validated_task_image_payloads(request.attachments or []))
 
