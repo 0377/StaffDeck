@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import base64
-from time import sleep
+from datetime import timedelta
+from hashlib import sha256
+from threading import Lock
+from time import monotonic, sleep
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
@@ -12,6 +15,7 @@ from app.api import knowledge as internal_knowledge
 from app.api import knowledge_bases as internal_knowledge_bases
 from app.api import scheduled_tasks as internal_scheduled_tasks
 from app.api import tools as internal_tools
+from app.async_jobs import enqueue_async_job
 from app.db import get_session
 from app.db.models import APIJob, AgentResourceBinding, KnowledgeIngestJob, Tool, utc_now
 from app.general_skills.schema import GeneralSkillImportRequest, GeneralSkillRunRequest
@@ -26,7 +30,9 @@ from app.knowledge.schema import (
 from app.public_api.auth import PublicPrincipal, enforce_agent_access, require_scopes
 from app.public_api.errors import PublicAPIError
 from app.public_api.idempotency import replay_idempotent_response, store_idempotent_response
-from app.public_api.jobs import create_job, job_read, register_job_handler, update_job
+from app.public_api.jobs import (
+    JOB_LEASE_SECONDS, create_job, ensure_not_cancelled, job_read, register_job_handler, update_job,
+)
 from app.public_api.runs import _job_actor
 from app.public_api.schemas import KnowledgeEntriesUpsert, ScheduledTaskPublicCreate
 from app.public_api.sessions import ensure_public_agent
@@ -43,6 +49,8 @@ from app.tools.tool_schema import (
 
 
 router = APIRouter(tags=["resources"])
+# 有界锁表避免随知识库数量增长；同库导入串行，分支快照只能复制已完成的上一篇。
+_ingest_locks = tuple(Lock() for _ in range(128))
 
 
 def _dump(value: Any) -> Any:
@@ -293,6 +301,17 @@ def list_knowledge_concepts(
 
 @register_job_handler("knowledge.ingest")
 def execute_knowledge_ingest(db: Session, job: APIJob) -> dict[str, Any]:
+    payload = dict(job.request_json or {})
+    key = f"{job.tenant_id}:{payload.get('knowledge_base_id')}".encode()
+    lock = _ingest_locks[int.from_bytes(sha256(key).digest()[:2], "big") % len(_ingest_locks)]
+    # 等待另一个导入完成期间，不保留 SQLite 读快照或未提交事务。
+    db.commit()
+    with lock:
+        ensure_not_cancelled(db, job)
+        return _execute_knowledge_ingest(db, job)
+
+
+def _execute_knowledge_ingest(db: Session, job: APIJob) -> dict[str, Any]:
     _credential, actor = _job_actor(db, job)
     payload = dict(job.request_json or {})
     entries = list(payload.get("entries") or [])
@@ -321,16 +340,79 @@ def execute_knowledge_ingest(db: Session, job: APIJob) -> dict[str, Any]:
             filename=str(entry.get("filename") or f"{job.id}-{index}.bin"),
             title=str(entry.get("title") or "Knowledge entry"),
             content_base64=str(entry.get("content_base64") or ""),
-            metadata={**dict(entry.get("metadata") or {}), "source_ref": entry.get("source_ref"), "external_id": entry.get("external_id")},
+            metadata={
+                **dict(entry.get("metadata") or {}), "source_ref": entry.get("source_ref"),
+                "external_id": entry.get("external_id"),
+                "_public_api_job_id": job.id, "_public_api_entry_index": index,
+                "_public_api_content_sha256": sha256(
+                    str(entry.get("content_base64") or "").encode()
+                ).hexdigest(),
+            },
         )
-        inner = internal_knowledge.upload_document(upload, str(job.agent_id), db, actor)
+        # 子任务自身保存归属与原文，覆盖「已建子任务但外层检查点未提交」的崩溃窗口。
+        # 不按 external_id 猜测其他 API 请求的子任务，也不重复创建文档。
+        candidates = db.exec(select(KnowledgeIngestJob).where(
+            KnowledgeIngestJob.tenant_id == job.tenant_id,
+            KnowledgeIngestJob.knowledge_base_id == upload.knowledge_base_id,
+            KnowledgeIngestJob.filename == upload.filename,
+        )).all()
+        matches = [row for row in candidates
+                   if (row.metadata_json or {}).get("metadata", {}).get("_public_api_job_id") == job.id
+                   and (row.metadata_json or {}).get("metadata", {}).get("_public_api_entry_index") == index]
+        if len(matches) > 1:
+            raise RuntimeError("Ambiguous knowledge ingest checkpoint")
+        if matches:
+            # 恢复与首次上传沿用相同的实时管理权限检查，不能仅凭历史子任务绕过撤权。
+            internal_knowledge._resolve_upload_knowledge_base(db, upload, str(job.agent_id), actor)
+            inner = matches[0]
+            saved = inner.metadata_json or {}
+            saved_meta = dict(saved.get("metadata") or {})
+            content_matches = (saved.get("content_base64") == upload.content_base64
+                               if "content_base64" in saved else
+                               saved_meta.get("_public_api_content_sha256")
+                               == upload.metadata["_public_api_content_sha256"])
+            if (not content_matches or saved.get("title") != upload.title
+                    or any(saved_meta.get(key) != upload.metadata.get(key)
+                           for key in ("source_ref", "external_id"))):
+                raise RuntimeError("Knowledge ingest checkpoint content mismatch")
+            if inner.status == "queued":
+                if inner.document_id:
+                    raise RuntimeError("Queued knowledge checkpoint already has a document")
+                # 重启恢复的排队任务须写入当前分支的后继快照，不能写回已失活的旧版本。
+                from app.agents.branching import knowledge_version_for_upload
+                from app.knowledge.service import KnowledgeService
+                version = knowledge_version_for_upload(
+                    db, job.tenant_id, upload.knowledge_base_id, str(job.agent_id),
+                    metadata_json=dict(saved.get("metadata") or {}),
+                )
+                inner.knowledge_base_version_id = version.id
+                db.add(inner)
+                db.commit()
+                enqueue_async_job("knowledge_ingest", KnowledgeService(db).run_ingest_job, inner.id)
+        else:
+            inner = internal_knowledge.upload_document(upload, str(job.agent_id), db, actor)
+        inner_id = inner.id
+        checkpoint = dict(job.result_json or {})
+        checkpoint["ingest_jobs"] = {**checkpoint.get("ingest_jobs", {}), str(index): inner_id}
+        job.result_json = checkpoint
+        update_job(db, job)
+        deadline, heartbeat = monotonic() + 1800, monotonic()
         while True:
-            db.expire_all()
-            current = db.get(KnowledgeIngestJob, inner.id)
+            # 每次轮询释放事务；取消检查与心跳也不能把读事务跨 sleep 保留。
+            db.rollback()
+            ensure_not_cancelled(db, job)
+            current = db.get(KnowledgeIngestJob, inner_id)
             if not current:
                 raise RuntimeError("Knowledge ingest job disappeared")
             if current.status in {"succeeded", "failed", "cancelled"}:
                 break
+            if monotonic() >= deadline:
+                raise TimeoutError(f"Knowledge ingest timed out: {inner_id}")
+            if monotonic() >= heartbeat:
+                job.lease_expires_at = utc_now() + timedelta(seconds=JOB_LEASE_SECONDS)
+                update_job(db, job)
+                heartbeat = monotonic() + 10
+            db.rollback()
             sleep(0.1)
         if current.status != "succeeded":
             raise RuntimeError(f"Knowledge ingest failed at {current.stage}: {current.error or current.status}")
