@@ -141,14 +141,18 @@ class AsyncJobQueue:
 
 _default_queue_lock = Lock()
 _default_queue = AsyncJobQueue()
+# 外层 API 会等待知识解析等子任务；必须使用独立执行器，防止占满子任务线程。
+_api_queue = AsyncJobQueue()
 
 
 def start_async_jobs() -> AsyncJobQueue:
     """Ensure a fresh process-local executor exists for this app lifecycle."""
-    global _default_queue
+    global _default_queue, _api_queue
     with _default_queue_lock:
         if not _default_queue.accepting:
             _default_queue = AsyncJobQueue()
+        if not _api_queue.accepting:
+            _api_queue = AsyncJobQueue()
         return _default_queue
 
 
@@ -160,7 +164,7 @@ def enqueue_async_job(
     **kwargs: Any,
 ) -> AsyncJob:
     with _default_queue_lock:
-        queue = _default_queue
+        queue = _api_queue if name.startswith(("public_api.", "internal.")) else _default_queue
     return queue.enqueue(name, func, *args, metadata=metadata, **kwargs)
 
 
@@ -172,4 +176,7 @@ def get_async_job_queue() -> AsyncJobQueue:
 def shutdown_async_jobs() -> None:
     with _default_queue_lock:
         queue = _default_queue
+        api_queue = _api_queue
+    # 外层排空时，内层仍须接受子任务，不能先关闭默认队列。
+    api_queue.shutdown()
     queue.shutdown()
