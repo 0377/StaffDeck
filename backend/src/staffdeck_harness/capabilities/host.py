@@ -258,7 +258,13 @@ class CapabilityHost:
 
     def invoke_proxy(self, proxy_name: str, arguments: Mapping[str, Any], ctx: InvocationContext) -> tuple[ModuleResult, Receipt | None]:
         with self._invoke_lock:
-            return self._invoke_proxy(proxy_name, arguments, ctx)
+            try:
+                return self._invoke_proxy(proxy_name, arguments, ctx)
+            except Exception:
+                # SQLAlchemy flush 失败后必须回滚；下一次资源查询不能复用失效事务。
+                # 异常继续交给调用方，不能自动重放可能已发送的业务操作。
+                self.db.rollback()
+                raise
 
     def _invoke_proxy(self, proxy_name: str, arguments: Mapping[str, Any], ctx: InvocationContext) -> tuple[ModuleResult, Receipt | None]:
         try:
@@ -329,7 +335,11 @@ class CapabilityHost:
                 with self.registry.work_lease() if self.registry else nullcontext():
                     return self._invoke(inv)
             except ModuleSdkError as exc:
+                self.db.rollback()
                 return ModuleResult.fail(exc.code, exc.message), None
+            except Exception:
+                self.db.rollback()
+                raise
 
     def _invoke(self, inv: ModuleInvocation) -> tuple[ModuleResult, Receipt | None]:
         if self.slot.snapshot.session_policy.get("read_only"):
@@ -414,6 +424,8 @@ class CapabilityHost:
         except ModuleSdkError as exc:
             result = ModuleResult.fail(exc.code, exc.message, extensions={"details": exc.details})
         except Exception as exc:  # provider blew up: maybe sent
+            # provider 可能在提交时失败。先恢复会话，再记录不确定回执；不释放写操作声明。
+            self.db.rollback()
             result = ModuleResult.fail("HARNESS_TOOL_ERROR", str(exc))
 
         # 4. ledger finish
