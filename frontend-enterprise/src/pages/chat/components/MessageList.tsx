@@ -148,12 +148,15 @@ export default function MessageList({
             ? harnessWorkspaceArtifacts(item)
             : [];
           const statusOnly = stoppedStatusOnly;
-          const showInlineTrace = Boolean(summaryForRender && !stoppedStatusOnly);
+          // Internal execution details are available in the diagnostics view.
+          const showInlineTrace = Boolean(SHOW_DEBUG && summaryForRender && !stoppedStatusOnly);
+          const showProcessing = item.role === 'assistant' && item.isStreaming;
 
           if (
             item.role === 'assistant'
             && !visibleContent
             && !showInlineTrace
+            && !showProcessing
             && !statusOnly
             && !scheduledDraft
             && !persistedCreatedTask

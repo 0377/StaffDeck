@@ -38,7 +38,10 @@ import json
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from app.core.purchase_draft_control import PurchaseDraftControl
 
 from sqlmodel import Session
 from pydantic import ValidationError
@@ -94,6 +97,7 @@ class HarnessV3TurnContext:
     # Off when a supervision hook may refuse/rewrite the final text (the coordinator decides).
     live_stream: bool = False
     stream_sink: Any = None
+    purchase_draft_control: PurchaseDraftControl | None = None
 
     @property
     def current_run_id(self) -> str:
@@ -221,6 +225,7 @@ def _model_thinking(model_config: ModelConfig) -> tuple[str, str]:
 
 
 def _step_prompt(requirement: TaskRequirement, state: PipelineState, decision_contexts: list[dict[str, Any]], attachments_text: str, *, system_tools: set[str] | None = None) -> str:
+    from app.core.business_reply import BUSINESS_REPLY_INSTRUCTIONS
     from staffdeck_harness.bridge.tool_guide import system_tool_guide
 
     parts: list[str] = [system_tool_guide(requirement.kind, system_tools)]
@@ -269,6 +274,7 @@ def _step_prompt(requirement: TaskRequirement, state: PipelineState, decision_co
         parts.append('如需表达等待用户、转人工、失败或槽位更新，可直接在最终输出返回 v2 结果报文：'
                      '{"action":"finish","status":"awaiting_user|handoff|failed|completed",'
                      '"reply_fragment":"给用户的回复","slot_updates":{}}。这不是工具调用。')
+    parts.append(BUSINESS_REPLY_INSTRUCTIONS)
     if requirement.current_user_message:
         parts.append("# 本次用户输入\n" + requirement.current_user_message)
     return "\n\n".join(parts)
@@ -428,6 +434,7 @@ class HarnessV3TaskAgent:
         host = CapabilityHost(
             db=host_db, guard=t.guard, security_context=runtime_security, slot=slot, fence=fence,
             model_config=model_config, trace=self._threadsafe_trace(trace), run_id=run_id,
+            purchase_draft_control=t.purchase_draft_control,
         )
         hook_lock = threading.Lock()
         host.hooks = hooks
@@ -496,7 +503,7 @@ class HarnessV3TaskAgent:
             receipt = execution_host.waiting_external_task
             return finish(TaskExecutionResult(task_frame_id=requirement.task_frame_id,
                 status="waiting_external_task", reply_fragment=receipt.get("user_reply") or
-                f"任务已受理，正在后台处理。任务号：{receipt['task_id']}。",
+                "已收到这项请求，正在处理。请稍后查看结果。",
                 structured_result=receipt, task_summary="异步任务已受理，等待外部结果",
                 action_count=execution_host.actions))
 
@@ -733,8 +740,11 @@ class HarnessV3TaskAgent:
             if cancelled():
                 raise HarnessExecutionCancelled("Harness v3 turn cancelled") from exc
             logger.exception("Harness v3 task agent failed")
-            trace("harness_v3_turn_failed", {"error": str(exc)})
-            return finish(self._failed(requirement, "HARNESS_V3_ENGINE_ERROR", str(exc), actions=actions))
+            from app.core.response_generator import public_error_detail, runtime_storage_error_code
+            code = runtime_storage_error_code(exc) or "HARNESS_V3_ENGINE_ERROR"
+            detail = public_error_detail(exc)
+            trace("harness_v3_turn_failed", {"error": detail, "code": code})
+            return finish(self._failed(requirement, code, detail, actions=actions))
         finally:
             slot.closed = True
             if pooled is not None:

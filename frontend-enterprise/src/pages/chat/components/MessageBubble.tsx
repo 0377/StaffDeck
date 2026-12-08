@@ -170,6 +170,8 @@ export default function MessageBubble({ chat, item, render }: MessageBubbleProps
               expanded={expanded}
               onToggle={toggleTrace}
             />
+          ) : item.role === 'assistant' && item.isStreaming && !visibleContent ? (
+            <div role="status" className="text-[13px] text-[#858b9c]">正在处理，请稍等…</div>
           ) : null}
 
           {!statusOnly && visibleContent ? (

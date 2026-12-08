@@ -317,7 +317,10 @@ class HarnessV3Engine(TurnCoordinator):
             client_turn_id=request.client_turn_id,
             run_id_provider=lambda: self.active_run_id or "",
             run_attempt_provider=lambda: self.active_frame_attempt_no or 1,
-            live_stream=getattr(self, "_allow_frame_stream", True) and not self.supervision_required(active_skill),
+            purchase_draft_control=self.purchase_draft_control,
+            # Public text is published by the coordinator after result and reply checks.
+            # Progress events still arrive while the task runs.
+            live_stream=False,
             stream_sink=getattr(self.services, "stream_sink", None),
         )
         pooled = self._turn_process(request, session, model_config)

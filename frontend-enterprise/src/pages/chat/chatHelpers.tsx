@@ -1299,6 +1299,16 @@ function streamErrorDetail(data: Record<string, unknown>): string | undefined {
   return deduped.length > 0 ? deduped.join(' · ').slice(0, 2000) : undefined;
 }
 
+export function publicChatErrorText(code: unknown): string {
+  if (code === 'HARNESS_SESSION_BUSY' || code === 'HARNESS_TURN_CONFLICT') {
+    return '上一条请求还在处理。请等处理结束后再发送。';
+  }
+  if (code === 'PERMISSION_DENIED') {
+    return '权限不足，无法办理这项操作。请联系管理员核对权限。';
+  }
+  return '这次处理没能完成。请先核对结果，再决定是否重试。';
+}
+
 export function streamErrorTraceLine(data: Record<string, unknown>, eventName: string): TraceLine {
   const code = typeof data.code === 'string' ? data.code.trim() : '';
   const errorType = typeof data.error_type === 'string' ? data.error_type.trim() : '';

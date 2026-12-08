@@ -3,7 +3,15 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app import paths
+from app.core.business_reply import (
+    BUSINESS_REPLY_INSTRUCTIONS,
+    PERMISSION_DENIED_REPLY,
+    UNCONFIRMED_REPLY,
+    is_permission_denial,
+)
 from app.core.context_projection import (
     compact_citation_hints,
     compact_current_step,
@@ -20,12 +28,28 @@ from app.tools.tool_schema import ToolResult
 
 
 PROMPT_PATH = paths.resource_dir() / "app" / "llm" / "prompts" / "response_generator_prompt.md"
-FALLBACK_REPLY = "抱歉，我暂时无法处理这个问题。您可以换个说法，或者我可以帮您转人工。"
-MODEL_FAILURE_SUGGESTION = "请检查模型配置、API Key、网络或模型服务状态后重试。"
-TOOL_FAILURE_SUGGESTION = "请检查工具配置、调用参数或外部服务状态后重试。"
+FALLBACK_REPLY = "我暂时无法处理这个问题。您可以换个说法再问一次。"
+
+_STORAGE_ERRORS = {
+    "RUNTIME_STORAGE_BUSY": "任务记录存储繁忙，暂时无法完成本轮处理",
+    "RUNTIME_STORAGE_ERROR": "任务记录暂时无法读写",
+}
+
+
+def runtime_storage_error_code(value: object) -> str | None:
+    """数据库异常可能已经被 SDK 包装成文本，公开响应只使用固定说明。"""
+    detail = str(value).lower()
+    if "database is locked" in detail or "database table is locked" in detail:
+        return "RUNTIME_STORAGE_BUSY"
+    if isinstance(value, SQLAlchemyError) or "[sql:" in detail or "[parameters:" in detail:
+        return "RUNTIME_STORAGE_ERROR"
+    return None
 
 
 def public_error_detail(value: object, fallback: str = "未知原因") -> str:
+    storage_code = runtime_storage_error_code(value)
+    if storage_code:
+        return _STORAGE_ERRORS[storage_code]
     detail = re.sub(r"\s+", " ", str(value or "")).strip()
     detail = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "sk-***", detail)
     detail = re.sub(r"\bpt-[A-Za-z0-9_-]{8,}\b", "pt-***", detail)
@@ -34,34 +58,18 @@ def public_error_detail(value: object, fallback: str = "未知原因") -> str:
     return detail[:500]
 
 
-def format_runtime_failure_reply(
-    title: str,
-    detail: object,
-    code: str | None = None,
-    suggestion: str | None = None,
-) -> str:
-    normalized_detail = public_error_detail(detail)
-    normalized_code = public_error_detail(code, "").strip()
-    code_part = f"（{normalized_code}）" if normalized_code else ""
-    normalized_detail = normalized_detail.rstrip("。.!！")
-    suffix = (suggestion or "请稍后重试，或联系管理员查看执行记录。").strip()
-    return f"{title}{code_part}：{normalized_detail}。{suffix}"
-
-
-def model_failure_suggestion(detail: object) -> str:
-    return MODEL_FAILURE_SUGGESTION
+def format_runtime_failure_reply(code: str | None) -> str:
+    """Public wording never interpolates identifiers or the provider's error text."""
+    if is_permission_denial({"code": code}):
+        return PERMISSION_DENIED_REPLY
+    if code in {"HARNESS_TURN_CONFLICT", "HARNESS_SESSION_BUSY"}:
+        return "上一条请求还在处理。请等处理结束后再发送。"
+    return UNCONFIRMED_REPLY
 
 
 def tool_failure_reply(tool_result: ToolResult) -> str:
     error = tool_result.error
-    code = error.code if error else None
-    detail = error.message if error else "工具未返回可用结果"
-    return format_runtime_failure_reply(
-        f"工具调用失败：{tool_result.tool_name}",
-        detail,
-        code,
-        TOOL_FAILURE_SUGGESTION,
-    )
+    return format_runtime_failure_reply(error.code if error else None)
 
 
 class ResponseGenerator:
@@ -124,7 +132,7 @@ class ResponseGenerator:
                 reply, session, router_decision, step_result, tool_result, skill
             )
         except Exception as exc:
-            return format_runtime_failure_reply("模型调用失败", exc, "LLM_ERROR", model_failure_suggestion(exc))
+            return format_runtime_failure_reply(runtime_storage_error_code(exc) or "LLM_ERROR")
 
     def generate_stream(
         self,
@@ -192,7 +200,7 @@ class ResponseGenerator:
             return
         except Exception as exc:
             yield from self.chunk_text(
-                format_runtime_failure_reply("模型调用失败", exc, "LLM_ERROR", model_failure_suggestion(exc))
+                format_runtime_failure_reply(runtime_storage_error_code(exc) or "LLM_ERROR")
             )
 
     def chunk_text(self, text: str, chunk_size: int = 8) -> Iterator[str]:
@@ -492,7 +500,7 @@ class ResponseGenerator:
             if isinstance(payload.get("conversation_context"), dict)
             else {},
             memory_context=None,
-            instructions=PROMPT_PATH.read_text(encoding="utf-8"),
+            instructions=f"{PROMPT_PATH.read_text(encoding='utf-8')}\n\n{BUSINESS_REPLY_INSTRUCTIONS}",
             stage_data=stage_data,
             output_contract=(
                 "只输出最终用户可见的 Markdown 正文，不输出 JSON 外壳、分析过程或内部状态；"

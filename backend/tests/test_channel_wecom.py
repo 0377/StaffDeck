@@ -695,7 +695,7 @@ def test_stream_reply_updates_one_stream_and_finishes() -> None:
     assert client.sent
     assert client.sent[-2][1] == {
         "stream_id": "staffdeck:binding-1:incoming-1:progress",
-        "content": "✅ 流程已结束",
+        "content": "处理结束，请查看结果",
         "finish": True,
     }
     assert client.sent[-1][1] == {
@@ -766,7 +766,8 @@ def test_stream_reply_renders_safe_progress_events() -> None:
         for item in client.sent
         if item[1].get("stream_id", "").endswith(":progress")
     )
-    assert "调用工具：查询订单…" in progress_content
+    assert "正在核对信息…" in progress_content
+    assert "调用工具" not in progress_content
     assert "结果已整理" not in progress_content
     final_content = client.sent[-1][1]["content"]
     assert final_content == "结果已整理"
@@ -776,7 +777,6 @@ def test_stream_reply_renders_intent_skill_and_capability_names() -> None:
     reply = WeComStreamReply.__new__(WeComStreamReply)
     reply._skill_names = {}
     reply._step_names = {}
-    reply._tool_names = {}
     assert reply._event_message(
         "router_decision_created", {"user_intent": "查询订单状态"}
     ) == "✅ 已判断意图：查询订单状态"
@@ -788,13 +788,18 @@ def test_stream_reply_renders_intent_skill_and_capability_names() -> None:
     ) == "⏳ 推进流程：核对订单信息…"
     assert reply._event_message(
         "tool_call_started", {"toolName": "订单查询能力", "arguments": {"order_id": "secret"}}
-    ) == "⏳ 调用工具：订单查询能力…"
+    ) == "⏳ 正在核对信息…"
     assert reply._event_message(
         "tool_call_finished", {"toolName": "订单查询能力", "success": True}
-    ) == "✅ 能力调用完成：订单查询能力"
+    ) == "⏳ 正在整理结果…"
+    assert reply._event_message(
+        "task_frame_started", {"skill_name": "administration-purchase-application"}
+    ) == "⏳ 正在处理当前任务…"
+    assert reply._event_message(
+        "router_decision_created", {"user_intent": "检查 fde_mcp.submission_prepare"}
+    ) == "⏳ 判断意图…"
     reply._skill_names = {"skill_leave_balance_query": "查询年假余额"}
     reply._step_names = {"skill_leave_balance_query": {"step_1": "核对员工身份"}}
-    reply._tool_names = {"leave.get_balance": "查询假期余额"}
     assert reply._event_message(
         "skill_started", {"to_skill_id": "skill_leave_balance_query"}
     ) == "⏳ 进入流程：查询年假余额…"
@@ -804,7 +809,7 @@ def test_stream_reply_renders_intent_skill_and_capability_names() -> None:
     ) == "⏳ 正在处理：核对员工身份…"
     assert reply._event_message(
         "tool_call_started", {"name": "leave.get_balance"}
-    ) == "⏳ 调用工具：查询假期余额…"
+    ) == "⏳ 正在核对信息…"
 
 
 def test_group_stream_reply_keeps_one_event_driven_progress_line() -> None:
@@ -2201,3 +2206,38 @@ def test_disconnect_timeout_not_fired_before_threshold() -> None:
     with Session(engine) as db:
         assert db.exec(select(ChannelDelivery)).all() == []
         assert "disconnect_alerted_at" not in (db.get(ChannelBinding, binding_id).config_json or {})
+
+
+def test_wecom_reconcile_counts_disconnect_from_observed_transition(monkeypatch) -> None:
+    """进程重启时旧连接可能已持续数小时，断开告警仍须等本次断开满 15 分钟。"""
+    from app.channels.adapters import wecom
+    from app.db.models import ChannelDelivery
+
+    engine = _test_engine()
+    binding_id = _seed_disconnect_alert_binding(engine, age_minutes=60)
+    observed_at = utc_now()
+    monkeypatch.setattr(wecom, "utc_now", lambda: observed_at)
+    with Session(engine) as db:
+        binding = db.get(ChannelBinding, binding_id)
+        binding.connected = True
+        binding.last_connected_at = observed_at - timedelta(hours=1)
+        db.commit()
+
+    manager = WeComStreamManager(db_engine=engine, client_factory=lambda bot_id, secret: FakeWSClient())
+    manager.ensure_binding = lambda binding_id: None
+    manager.reconcile_once()
+    with Session(engine) as db:
+        assert db.exec(select(ChannelDelivery)).all() == []
+
+    # 后续轮询必须保留第一次断开的时刻，持续超时仍会告警。
+    monkeypatch.setattr(wecom, "utc_now", lambda: observed_at + timedelta(minutes=16))
+    manager.reconcile_once()
+    with Session(engine) as db:
+        assert len(db.exec(select(ChannelDelivery).where(ChannelDelivery.kind == "admin_alert")).all()) == 1
+        assert db.get(ChannelBinding, binding_id).config_json["disconnected_since"] == observed_at.isoformat()
+
+    manager._set_connected(binding_id, True)
+    with Session(engine) as db:
+        config = db.get(ChannelBinding, binding_id).config_json
+        assert "disconnected_since" not in config
+        assert "disconnect_alerted_at" not in config

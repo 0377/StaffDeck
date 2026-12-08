@@ -22,11 +22,14 @@ key and are never deduplicated; they still get a receipt.
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
+from time import monotonic, sleep
 from typing import Any, Mapping
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlmodel import Session, select
 
 from app.db.models import HarnessInvocationRecord, utc_now
@@ -151,12 +154,11 @@ class InvocationLedger:
         row = self.db.get(HarnessInvocationRecord, receipt.ledger_id)
         if row is None or row.status != "completed":
             return
-        row.response_cache_json = {
+        cache = {
             "success": result.success, "data": result.data, "error": result.error,
             "citations": list(result.citations), "artifacts": list(result.artifacts),
         }
-        self.db.add(row)
-        self.db.commit()
+        self._commit_record(row, {"response_cache_json": cache}, expected_status="completed")
 
     def start(self, invocation: ModuleInvocation) -> LedgerEntry:
         ctx = invocation.context
@@ -173,9 +175,8 @@ class InvocationLedger:
             arguments_json=_audit(dict(invocation.arguments)),
             approval_json={"engine": invocation.metadata.get("execution_engine", "harness_v3"), "snapshot_id": ctx.snapshot_id, "binding_id": invocation.binding_id},
         )
-        self.db.add(row)
         try:
-            self.db.commit()
+            self._commit_record(row)
         except IntegrityError:
             self.db.rollback()
             # Lost the race on the side-effect claim; let the caller replay.
@@ -198,22 +199,63 @@ class InvocationLedger:
             "citations": list(safe_result.citations),
             "artifacts": list(safe_result.artifacts),
         }
+        changes: dict[str, Any] = {}
         if result.success:
-            row.status = "completed"
+            status = "completed"
         else:
             code = str((result.error or {}).get("code") or "")
             if code in NOT_SENT_CODES or not entry.invocation.side_effecting:
-                row.status = "failed"
-                row.logical_action_key = None
+                status = "failed"
+                changes["logical_action_key"] = None
             else:
-                row.status = "outcome_unknown"
-        row.result_json = _audit(payload)
-        row.response_cache_json = payload if row.status == "completed" and cache_result else {}
-        row.finished_at = utc_now()
-        row.updated_at = utc_now()
-        self.db.add(row)
-        self.db.commit()
+                status = "outcome_unknown"
+        now = utc_now()
+        changes.update(status=status, result_json=_audit(payload),
+                       response_cache_json=payload if status == "completed" and cache_result else {},
+                       finished_at=now, updated_at=now)
+        self._commit_record(row, changes, expected_status="started")
         return entry.receipt
+
+    def _commit_record(self, row: HarnessInvocationRecord, changes: Mapping[str, Any] | None = None,
+                       *, expected_status: str | None = None) -> None:
+        # 锁冲突只重放本地回执，保留已取得的业务结果，绝不再调用 provider。
+        fields = dict(changes or {})
+        record_id = row.id
+        for name, value in fields.items():
+            setattr(row, name, value)
+        self.db.add(row)
+        isolated = not self.db.deleted and all(item is row for item in (*self.db.new, *self.db.dirty))
+        deadline: float | None = None
+        delay = 0.025
+        while True:
+            try:
+                if deadline is not None:
+                    if expected_status is None:
+                        self.db.add(row)
+                    else:
+                        result = self.db.exec(update(HarnessInvocationRecord).where(
+                            HarnessInvocationRecord.id == record_id,
+                            HarnessInvocationRecord.status == expected_status,
+                        ).values(**fields).execution_options(synchronize_session=False))
+                        if result.rowcount != 1:
+                            self.db.rollback()
+                            raise OutcomeUnknown("回执状态已由其他任务更新，请读取原调用状态。")
+                self.db.commit()
+                if deadline is not None and expected_status is not None:
+                    self.db.expire(row)
+                return
+            except OperationalError as exc:
+                self.db.rollback()
+                sqlite_code = getattr(exc.orig, "sqlite_errorcode", 0)
+                if (not isolated or not isinstance(exc.orig, sqlite3.Error)
+                        or (sqlite_code & 0xFF) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
+                    raise
+                if deadline is None:
+                    deadline = monotonic() + 2.0
+                if monotonic() >= deadline:
+                    raise
+                sleep(delay)
+                delay = min(delay * 2, 0.2)
 
     def deny(self, entry: LedgerEntry, reason: Mapping[str, Any]) -> Receipt:
         row = entry.row

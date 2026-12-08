@@ -3,6 +3,11 @@
 from __future__ import annotations
 from contextlib import nullcontext
 
+from app.core.business_reply import (
+    PERMISSION_DENIED_REPLY,
+    PURCHASE_DRAFT_DENIED_REPLY,
+    is_permission_denial,
+)
 from staffdeck_harness.contracts.errors import ActivationFenced
 from staffdeck_harness.contracts.invocation import ModuleResult
 from staffdeck_harness.sop.submission import SopResultValidator, STEP_RESULT_SCHEMA
@@ -173,6 +178,7 @@ class ExecutionHost:
                     ), None
                 if self.recovery_blocked:
                     return ModuleResult.fail(self.recovery_blocked["code"], self.recovery_blocked["message"]), None
+                result_count = len(host.results)
                 if name.removeprefix("mcp__staffdeck__") == "external_task_status":
                     from app.db.models import ExternalBusinessTask
                     task = host.db.get(ExternalBusinessTask, str(arguments.get("task_id") or ""))
@@ -190,6 +196,21 @@ class ExecutionHost:
                     result, receipt = host.invoke_proxy(name, arguments, ctx)
                 self.actions += 1
                 control = is_control_tool(name)
+                if not control and not result.success and is_permission_denial(result.error):
+                    # Stop inside the invocation lock so parallel or repeated calls cannot
+                    # replace a denied write with another attempted write during this task.
+                    item = host.results[-1] if len(host.results) > result_count else {}
+                    inputs = arguments.get("arguments")
+                    purchase_draft = (
+                        item.get("tool_name") == "fde_mcp.submission_prepare"
+                        and isinstance(inputs, dict) and inputs.get("formType") == "PURCHASE"
+                    )
+                    message = PURCHASE_DRAFT_DENIED_REPLY if purchase_draft else PERMISSION_DENIED_REPLY
+                    self.recovery_blocked = {**result.error, "message": message, "retryable": False}
+                    host._emit("harness_action_failed", {
+                        "iteration": self.actions, "tool_name": name, "error": dict(result.error),
+                    })
+                    return result, receipt
                 if control:
                     self.control_blocked = self.submission_recovery.observe(result,
                         schema=STEP_RESULT_SCHEMA, allowed_next_steps=host.slot.allowed_next_steps)

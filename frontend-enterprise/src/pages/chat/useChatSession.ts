@@ -118,6 +118,7 @@ import {
   shouldDeferPersistedEventToLiveStream,
   shouldKeepRealtimeMessage,
   stepResultTraceLine,
+  publicChatErrorText,
   streamErrorTraceLine,
   streamSkillLabel,
   streamingMessageId,
@@ -2493,7 +2494,7 @@ export function useChatSession(options: UseChatSessionOptions = {}) {
         id: `scheduled_error_${Date.now()}`,
         turnId: errorTurnId,
         role: 'assistant',
-        content: typeof item.data.message === 'string' ? item.data.message : '定时任务执行失败。',
+        content: publicChatErrorText(item.data.code),
         created_at: new Date().toISOString(),
         isError: true,
       });

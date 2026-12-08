@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import unquote, urlparse
 from uuid import uuid4
@@ -34,6 +34,7 @@ from app.channels.media import (
     MAX_ENCRYPTED_CHANNEL_MEDIA_BYTES,
     ensure_channel_media_size,
 )
+from app.core.business_reply import business_progress_label
 from app.db import engine
 from app.db.models import ChannelBinding, utc_now
 
@@ -89,9 +90,9 @@ def _split_wecom_text(text: str, max_bytes: int = 1800) -> list[str]:
 
 def _load_wecom_progress_names(
     binding: ChannelBinding,
-) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, str]]:
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
     # The same composition_snapshot_compiled event enriches every trace renderer.
-    return {}, {}, {}
+    return {}, {}
 
 
 async def _download_wecom_media_limited(url: str, aes_key: str) -> tuple[bytes, str | None]:
@@ -302,7 +303,6 @@ class WeComStreamReply:
         *,
         skill_names: dict[str, str] | None = None,
         step_names: dict[str, dict[str, str]] | None = None,
-        tool_names: dict[str, str] | None = None,
     ):
         self._binding = binding
         self._frame = frame
@@ -329,7 +329,6 @@ class WeComStreamReply:
         self._last_answer_sent = ""
         self._skill_names = dict(skill_names or {})
         self._step_names = dict(step_names or {})
-        self._tool_names = dict(tool_names or {})
         self._worker = threading.Thread(
             target=self._run,
             name=f"staffdeck-wecom-reply-{self._stream_id[-24:]}",
@@ -401,46 +400,38 @@ class WeComStreamReply:
     def _event_progress(self, event_type: str, payload: dict[str, Any]) -> tuple[str, str] | None:
         """Render the same high-level milestones shown by the Feishu trace UI."""
         if event_type == "router_decision_created":
-            intent = str(payload.get("user_intent") or payload.get("intent") or "").strip()
+            intent = business_progress_label(str(payload.get("user_intent") or payload.get("intent") or "").strip())
             return "intent", f"✅ 已判断意图：{intent}" if intent else "⏳ 判断意图…"
         if event_type in {"skill_started", "skill_resumed"}:
             skill_id = _wecom_event_label(payload, "to_skill_id", "from_skill_id", "skill_id")
             name = _wecom_event_label(payload, "skill_name", "skillName", "name")
-            name = name or self._skill_names.get(skill_id, "")
+            name = business_progress_label(name or self._skill_names.get(skill_id, ""))
             prefix = "进入流程" if event_type == "skill_started" else "恢复流程"
             return "skill", f"⏳ {prefix}：{name}…" if name else f"⏳ {prefix}…"
         if event_type == "skill_step_changed":
             skill_id = _wecom_event_label(payload, "to_skill_id", "from_skill_id", "skill_id")
             step_id = _wecom_event_label(payload, "to_step_id", "step_id")
             step = _wecom_event_label(payload, "to_step_name", "step_name")
-            step = step or self._step_names.get(skill_id, {}).get(step_id, "")
+            step = business_progress_label(step or self._step_names.get(skill_id, {}).get(step_id, ""))
             return "step", f"⏳ 推进流程：{step}…" if step else "⏳ 推进流程…"
         if event_type == "task_frame_started":
             skill_id = _wecom_event_label(payload, "skill_id")
             step_id = _wecom_event_label(payload, "step_id")
             name = _wecom_event_label(payload, "skill_name", "name", "title")
             name = self._step_names.get(skill_id, {}).get(step_id, "") or name
-            name = name or self._skill_names.get(skill_id, "")
+            name = business_progress_label(name or self._skill_names.get(skill_id, ""))
             return "task", f"⏳ 正在处理：{name}…" if name else "⏳ 正在处理当前任务…"
         if event_type in {"tool_call_started", "capability_started"}:
-            name = _wecom_event_label(
-                payload, "toolName", "tool_display_name", "display_name", "name", "toolId"
-            )
-            name = self._tool_names.get(name, name)
-            return "tool", f"⏳ 调用工具：{name}…" if name else "⏳ 调用工具…"
+            # A provider name can be an internal identifier even in a display-name field.
+            return "tool", "⏳ 正在核对信息…"
         if event_type in {"tool_result", "tool_call_finished", "capability_completed"}:
-            name = _wecom_event_label(
-                payload, "toolName", "tool_display_name", "display_name", "tool_name", "name"
-            )
-            name = self._tool_names.get(name, name)
-            failed = payload.get("isError") is True or payload.get("success") is False
-            prefix = "❌ 能力调用失败" if failed else "✅ 能力调用完成"
-            return "tool", f"{prefix}：{name}" if name else prefix
+            # Individual calls do not establish the outcome of the user's request.
+            return "tool", "⏳ 正在整理结果…"
         if event_type in {"knowledge_query_started", "knowledge_search_started"}:
             query = payload.get("query")
             if isinstance(query, dict):
                 query = query.get("query")
-            query_text = str(query or payload.get("text") or "").strip()[:80]
+            query_text = business_progress_label(str(query or payload.get("text") or "").strip())[:80]
             return "knowledge", f"⏳ 查询业务资料：{query_text}…" if query_text else "⏳ 查询业务资料…"
         if event_type in {"knowledge_query_finished", "knowledge_result", "knowledge_search_completed"}:
             chunks = payload.get("chunks")
@@ -474,7 +465,7 @@ class WeComStreamReply:
                 self._finished = True
                 self._condition.notify_all()
                 return False
-            self._upsert_progress("status", "✅ 流程已结束")
+            self._upsert_progress("status", "处理结束，请查看结果")
             self._finished = True
             self._animation_enabled = False
             self._processing_key = None
@@ -881,16 +872,19 @@ class WeComStreamManager:
                 if connected:
                     statement = statement.where(ChannelBinding.status == "active")
                 statement = statement.where(ChannelBinding.connected != connected)
-                values: dict[str, Any] = {"connected": connected, "updated_at": utc_now()}
+                observed_at = utc_now()
+                values: dict[str, Any] = {"connected": connected, "updated_at": observed_at}
                 if connected:
-                    # 记录最近一次成功连接时间(断开超时告警的时间基准)
-                    values["last_connected_at"] = utc_now()
+                    values["last_connected_at"] = observed_at
                 result = db.exec(statement.values(**values))
                 if result.rowcount == 1:
+                    from app.channels.config_store import patch_binding_config
+
                     if connected:
-                        # 断开告警标记在重连成功时清除(允许下次再告警)
-                        from app.channels.config_store import patch_binding_config
-                        patch_binding_config(db, binding_id, remove_keys=("disconnect_alerted_at",))
+                        patch_binding_config(db, binding_id, remove_keys=("disconnect_alerted_at", "disconnected_since"))
+                    else:
+                        # 重启和真实断线都从首次观察到断开开始计时，不沿用上一次连通的时间。
+                        patch_binding_config(db, binding_id, set_values={"disconnected_since": observed_at.isoformat()})
                     db.commit()
                 else:
                     db.rollback()
@@ -907,13 +901,20 @@ class WeComStreamManager:
                 config = dict(binding.config_json or {})
                 if config.get("disconnect_alerted_at"):
                     return
-                # 时间基准:最近成功连接时间;从未连上过则以最近更新(保存凭证)时刻起算
-                baseline = binding.last_connected_at or binding.updated_at
-                if not baseline or utc_now() - baseline < timedelta(
+                # 兼容旧绑定和从未成功连接的绑定，使用最近一次保存或状态更新作为回退。
+                baseline = binding.updated_at or binding.last_connected_at
+                try:
+                    disconnected_since = datetime.fromisoformat(config.get("disconnected_since", ""))
+                    if disconnected_since.tzinfo is None:
+                        baseline = disconnected_since
+                except (TypeError, ValueError):
+                    pass
+                now = utc_now()
+                if not baseline or now - baseline < timedelta(
                     minutes=WECOM_DISCONNECT_ALERT_MINUTES
                 ):
                     return
-                config["disconnect_alerted_at"] = utc_now().isoformat()
+                config["disconnect_alerted_at"] = now.isoformat()
                 binding.config_json = config
                 binding.updated_at = utc_now()
                 db.add(binding)
@@ -1260,14 +1261,13 @@ class WeComAdapter(ManagedIngressLifecycle):
         stream = get_wecom_stream_manager().get_stream(binding.id)
         if not stream or not isinstance(frame, dict):
             return None
-        skill_names, step_names, tool_names = _load_wecom_progress_names(binding)
+        skill_names, step_names = _load_wecom_progress_names(binding)
         return WeComStreamReply(
             binding,
             frame,
             stream,
             skill_names=skill_names,
             step_names=step_names,
-            tool_names=tool_names,
         )
 
     def ingress_manager(self):

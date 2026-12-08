@@ -228,7 +228,7 @@ def test_provider_sandbox_local_invalid_arguments(module, host, invocation):
     res = invoke_provider(provider, host(), _call(invocation, "read_file"))
     assert res.success is False
     assert res.error["code"]
-    assert isinstance(res.extensions.get("details"), dict)
+    assert res.error["details"]["input_schema"]["required"] == ["path"]
 
 
 def test_provider_sandbox_local_missing_file(module, host, invocation):
@@ -242,7 +242,7 @@ def test_provider_sandbox_local_nonzero_exit_is_a_failure(module, host, invocati
     provider = module(MODULE_ID).provider
     res = invoke_provider(provider, host(), _call(invocation, "exec_command", command="exit 3", timeout_seconds=5))
     assert res.success is False and res.error["code"] == "COMMAND_EXIT_NONZERO"
-    assert res.extensions["data"]["ok"] is not True
+    assert res.error["details"]["result"]["ok"] is False
 
 
 def test_provider_sandbox_local_cross_tenant_context_is_denied(module, host, invocation):
@@ -259,12 +259,14 @@ def test_provider_sandbox_local_discover_artifacts(module, host, invocation, tmp
     h = host()
     ctx = _call(invocation, "write_file", path="report.md", content="# 报告\n").context
     assert invoke_provider(provider, h, _call(invocation, "write_file", path="report.md", content="# 报告\n")).success is True
+    # 技能挂载文件和报销核对脚本是内部工作材料，生成报告时不能自动出现在下载区。
+    for relative in (".harness/skill-packages/SKILL.md", ".tmp-finance/verify.py"):
+        path = h._sandbox.workspace_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("internal", encoding="utf-8")
     found = h._sandbox.discover_artifacts(ctx.task_frame_id or ctx.turn_id)
-    assert isinstance(found, list)
-    if found:  # artifact discovery is a legacy heuristic; when it reports, the shape is stable
-        item = found[0]
-        assert item["source"] == "harness_v3.workspace_discovery"
-        assert item["sandbox_path"].startswith("/") and item["display_name"]
+    assert [item["path"] for item in found] == ["report.md"]
+    assert found[0]["source"] == "harness_v3.workspace_discovery"
 
 
 # --------------------------------------------------------------------------- 5. PEP

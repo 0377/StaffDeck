@@ -26,7 +26,7 @@ import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from sqlmodel import Session
 
@@ -39,6 +39,9 @@ from staffdeck_harness.contracts.hooks import HookDecision
 from staffdeck_harness.contracts.invocation import InvocationContext, ModuleInvocation, ModuleResult, Receipt
 from staffdeck_harness.contracts.security import ResourceRef, SecurityContext
 from staffdeck_harness.security.profile import Guard
+
+if TYPE_CHECKING:
+    from app.core.purchase_draft_control import PurchaseDraftControl
 
 logger = logging.getLogger(__name__)
 
@@ -201,6 +204,7 @@ class CapabilityHost:
     # Optional hook point for ``pre_tool``/``post_tool`` decisions, wired by the task agent to
     # its InteractionPipelineHost. When unset, the host runs without a hook plan (unit tests).
     hooks: Callable[[str, ModuleInvocation, ModuleResult | None], HookDecision] | None = None
+    purchase_draft_control: PurchaseDraftControl | None = None
     _hook_trace: Callable[[str, dict[str, Any]], None] | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
@@ -393,6 +397,14 @@ class CapabilityHost:
             receipt = self._ledger.deny(entry, exc.to_dict())
             return ModuleResult.fail(exc.code, exc.message), receipt
 
+        if self.purchase_draft_control is not None:
+            refusal = self.purchase_draft_control.refusal(inv, descriptors)
+            if refusal:
+                self._emit("capability_denied", {"operation": inv.operation,
+                    "resource": inv.binding_id, "reason": "PURCHASE_DRAFT_ONLY"})
+                return ModuleResult(success=False, error={"code": "PURCHASE_DRAFT_ONLY",
+                    "message": refusal, "executed": False, "retryable": False}), None
+
         # 2. ledger: replay or block
         try:
             replay = self._ledger.replay_or_block(inv)
@@ -426,7 +438,10 @@ class CapabilityHost:
         except Exception as exc:  # provider blew up: maybe sent
             # provider 可能在提交时失败。先恢复会话，再记录不确定回执；不释放写操作声明。
             self.db.rollback()
-            result = ModuleResult.fail("HARNESS_TOOL_ERROR", str(exc))
+            from app.core.response_generator import public_error_detail, runtime_storage_error_code
+            logger.exception("Capability execution failed operation=%s", inv.operation)
+            result = ModuleResult.fail(runtime_storage_error_code(exc) or "HARNESS_TOOL_ERROR",
+                                       public_error_detail(exc))
 
         # 4. ledger finish
         receipt = self._ledger.finish(entry, result, cache_result=False)

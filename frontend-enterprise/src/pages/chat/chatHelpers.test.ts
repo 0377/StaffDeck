@@ -13,6 +13,7 @@ import {
   knowledgeCitations,
   messageAttachments,
   normalizePersistedTraceLine,
+  publicChatErrorText,
   renderInlineMarkdown,
   reduceReplyText,
   scheduledDraftForMessage,
@@ -32,6 +33,14 @@ function message(patch: Partial<ChatMessage> = {}): ChatMessage {
 }
 
 describe('chat history consumer contract', () => {
+  it.each(['HARNESS_SESSION_BUSY', 'HARNESS_TURN_CONFLICT'])('shows a clear wait message for %s', (code) => {
+    expect(publicChatErrorText(code)).toBe('上一条请求还在处理。请等处理结束后再发送。');
+  });
+
+  it('distinguishes lack of permission from an unconfirmed result', () => {
+    expect(publicChatErrorText('PERMISSION_DENIED')).toContain('权限不足');
+    expect(publicChatErrorText('OUTCOME_UNKNOWN')).toContain('核对结果');
+  });
   it('pairs engine results by call ID and preserves failures and timing', () => {
     const started = harnessEventTraceLine('harness_action_created', {
       task_frame_id: 'f', iteration: 1, call_id: 'call-one', action: 'tool', tool_name: '',

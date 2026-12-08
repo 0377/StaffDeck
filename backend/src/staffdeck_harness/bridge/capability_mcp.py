@@ -36,9 +36,11 @@ import mcp.types as mt
 import uvicorn
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel import Server
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import Request
 
-from staffdeck_harness.contracts.invocation import InvocationContext
+from staffdeck_harness.contracts.errors import OutcomeUnknown
+from staffdeck_harness.contracts.invocation import InvocationContext, ModuleResult
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +171,17 @@ class CapabilityMcpServer:
         inv_ctx = act.context_factory(trace_id) if act.context_factory is not None else None
         loop = asyncio.get_running_loop()
         # The CapabilityHost is synchronous (SQLModel session); keep it off the event loop.
-        result, receipt = await loop.run_in_executor(None, act.host.invoke_proxy, params.name, dict(params.arguments or {}), inv_ctx)
+        try:
+            result, receipt = await loop.run_in_executor(
+                None, act.host.invoke_proxy, params.name, dict(params.arguments or {}), inv_ctx,
+            )
+        except (SQLAlchemyError, OutcomeUnknown) as exc:
+            # 回执可能在业务调用后落库失败。保留可诊断状态，不把 SQL 交给模型，也不重放业务。
+            from app.core.response_generator import runtime_storage_error_code
+
+            code = runtime_storage_error_code(exc) or "OUTCOME_UNKNOWN"
+            logger.warning("能力回执无法确认 code=%s call_id=%s", code, trace_id)
+            result, receipt = ModuleResult.fail(code, "暂时无法确认原工具调用回执，请核对原请求结果。"), None
         payload: dict[str, Any] = {"success": result.success}
         if result.success:
             payload["data"] = result.data

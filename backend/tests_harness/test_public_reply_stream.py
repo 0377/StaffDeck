@@ -70,6 +70,28 @@ def test_plain_text_streams_before_finish_and_rewrite_replaces_once():
     assert len(events) == 3
 
 
+def test_finish_envelope_after_prose_stays_off_the_public_stream():
+    emitted = []
+    projection = PublicTextProjection(emitted.append)
+    prose = "台账已生成。\n\n"
+    envelope = json.dumps({"action": "finish", "status": "completed",
+                           "reply_fragment": "台账已校验。", "slot_updates": {}})
+    for char in prose + envelope:
+        projection.feed(char)
+    assert "".join(emitted) == prose
+    assert native_result(prose + envelope)["reply_fragment"] == "台账已校验。"
+
+
+def test_database_failure_does_not_publish_statement_or_model_error_label():
+    from app.core.response_generator import format_runtime_failure_reply, runtime_storage_error_code
+
+    error = "MODEL_UPSTREAM_UNAVAILABLE: database is locked [SQL: INSERT INTO agent_events] [parameters: ('private',)]"
+    code = runtime_storage_error_code(error)
+    assert code == "RUNTIME_STORAGE_BUSY"
+    reply = format_runtime_failure_reply(code)
+    assert "暂时无法确认" in reply
+    assert not any(value in reply for value in ("private", "agent_events", "LLM_ERROR", "SQL", code))
+
 @pytest.mark.parametrize("text", ['{"example": 1}', '```json\n{"example": 1}\n```'])
 def test_user_requested_json_and_code_are_preserved(text):
     events = []

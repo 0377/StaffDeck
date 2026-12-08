@@ -13,6 +13,7 @@ from app.agents.branching import (
 from app.channels.service_outbox import stage_channel_delivery
 from app.config import get_settings
 from app.core.agent_identity_prompt import AgentIdentityPrompt
+from app.core.business_reply import is_permission_denial
 from app.core.cancellation import clear_chat_turn_cancelled
 from app.core.conversation_context import (
     ConversationContextSettings,
@@ -27,7 +28,8 @@ from app.core.human_handoff_service import HumanHandoffService
 from app.core.response_generator import (
     ResponseGenerator,
     format_runtime_failure_reply,
-    model_failure_suggestion,
+    public_error_detail,
+    runtime_storage_error_code,
 )
 from app.core.skill_runtime import SkillRuntime
 from app.core.slash_commands import SlashCommandError
@@ -226,12 +228,7 @@ class AgentLoop:
             )
             self.db.commit()
             return ChatTurnResponse(
-                reply=format_runtime_failure_reply(
-                    "Harness 并发或重复请求已阻止",
-                    exc,
-                    error_code,
-                    "请等待原请求完成，或为新请求使用新的 client_turn_id。",
-                ),
+                reply=format_runtime_failure_reply(error_code),
                 session_id=chat_session.id,
                 runtime_error_code=error_code,
                 step_result=step_result,
@@ -265,41 +262,46 @@ class AgentLoop:
             chat_session = chat_session or self._get_or_create_session(request)
             return self._finish_with_error(chat_session, exc.code, exc.message)
         except LLMError as exc:
-            runtime_error_code = "LLM_ERROR"
+            runtime_error_code = runtime_storage_error_code(exc) or "LLM_ERROR"
+            detail = public_error_detail(exc)
+            if runtime_error_code != "LLM_ERROR":
+                self.db.rollback()
             chat_session = engine.session
             user_message_id = engine.user_message_id
-            engine.mark_interrupted("LLM_ERROR", str(exc))
+            engine.mark_interrupted(runtime_error_code, detail)
             chat_session = chat_session or self._get_or_create_session(request)
             self.events.record(
                 request.tenant_id,
                 chat_session.id,
                 "error_occurred",
-                {"code": "LLM_ERROR", "message": str(exc)},
+                {"code": runtime_error_code, "message": detail},
             )
             self.db.commit()  # close() rolls back its caller transaction before releasing the lease
-            reply = format_runtime_failure_reply(
-                "模型调用失败", exc, "LLM_ERROR", model_failure_suggestion(exc)
-            )
+            reply = format_runtime_failure_reply(runtime_error_code)
         except Exception as exc:  # noqa: BLE001 - report any runtime failure through the turn boundary
             storage_error = isinstance(exc, EngineStoragePermissionDenied)
-            runtime_error_code = exc.code if storage_error else "HARNESS_V3_ERROR"
+            database_error = runtime_storage_error_code(exc)
+            if database_error:
+                # SQLAlchemy 执行失败后必须先回滚，才能记录中断并结束会话。
+                self.db.rollback()
+            exception_code = getattr(exc, "code", None)
+            if is_permission_denial({"code": exception_code}):
+                runtime_error_code = "PERMISSION_DENIED"
+            else:
+                runtime_error_code = exc.code if storage_error else database_error or "HARNESS_V3_ERROR"
+            detail = public_error_detail(exc)
             chat_session = engine.session
             user_message_id = engine.user_message_id
-            engine.mark_interrupted(runtime_error_code, str(exc))
+            engine.mark_interrupted(runtime_error_code, detail)
             chat_session = chat_session or self._get_or_create_session(request)
             self.events.record(
                 request.tenant_id,
                 chat_session.id,
                 "error_occurred",
-                {"code": runtime_error_code, "message": str(exc)},
+                {"code": runtime_error_code, "message": detail},
             )
             self.db.commit()
-            reply = format_runtime_failure_reply(
-                "引擎存储不可访问" if storage_error else "Harness v3 执行出错",
-                exc,
-                runtime_error_code,
-                "请管理员修复引擎目录权限后重试。" if storage_error else "请查看执行记录或服务日志定位具体原因。",
-            )
+            reply = format_runtime_failure_reply(runtime_error_code)
         finally:
             terminal_record = getattr(engine, "turn_record", None)
             terminal_session = getattr(engine, "session", None)
@@ -1257,12 +1259,7 @@ class AgentLoop:
     def _finish_with_error(
         self, chat_session: ChatSession, code: str, message: str
     ) -> ChatTurnResponse:
-        reply = format_runtime_failure_reply(
-            "系统配置错误",
-            message,
-            code,
-            "请在管理端补齐配置后重试。",
-        )
+        reply = format_runtime_failure_reply(code)
         self.events.record(
             chat_session.tenant_id,
             chat_session.id,

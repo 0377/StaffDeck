@@ -312,6 +312,50 @@ def test_host_pep_allows_bound_tool_and_runs_provider(db, monkeypatch):
     assert receipt is not None and receipt.status == "completed"
 
 
+def test_purchase_draft_confirmation_blocks_other_writes_even_with_permission(db, monkeypatch):
+    from app.core.purchase_draft_control import PurchaseDraftControl
+
+    class Provider(_RecordingProvider):
+        def invoke(self, host, inv):
+            self.calls.append(inv.binding_id)
+            return ModuleResult.ok({"saved": inv.binding_id == "draft"})
+
+    tools = {}
+    for key, name in {"draft": "submission_prepare", "submit": "submission_submit",
+                      "order": "purchase_order_create", "read": "submission_get"}.items():
+        tool = _tool(db, key)
+        tool.name = f"fde_mcp.{name}"
+        tool.tool_type = "mcp"
+        db.add(tool)
+        db.commit()
+        ensure_private_resource_binding(db, "t1", "a1", "tool", key)
+        tools[key] = _cap("tool", key, {"tool_type": "mcp"})
+    db.commit()
+    provider = Provider()
+    _install_registry(monkeypatch, provider)
+    snapshot = CompositionCompiler(hooks=()).compile(_staff(list(tools.values())))
+    first = _host(db, snapshot)
+    second = _host(db, snapshot)
+    first.purchase_draft_control = second.purchase_draft_control = (
+        PurchaseDraftControl.from_user_message("确认保存草稿")
+    )
+
+    def call(host, key, trace_id, arguments=None):
+        return host.invoke_proxy("tool_invoke", {"tool_id": key, "arguments": arguments or {}},
+                                 _ctx(trace_id=trace_id))
+
+    assert call(first, "read", "read")[0].success
+    for key in ("submit", "order"):
+        refused, receipt = call(first, key, key)
+        assert refused.error["code"] == "PURCHASE_DRAFT_ONLY", refused.error
+        assert not receipt
+    assert call(first, "draft", "wrong-form", {"formType": "PAYMENT"})[0].error["code"] == "PURCHASE_DRAFT_ONLY"
+    assert call(first, "draft", "save", {"formType": "PURCHASE"})[0].data == {"saved": True}
+    assert call(second, "submit", "later-approval")[0].error["code"] == "PURCHASE_DRAFT_ONLY"
+    assert call(second, "draft", "duplicate-save", {"formType": "PURCHASE"})[0].error["code"] == "PURCHASE_DRAFT_ONLY"
+    assert provider.calls == ["read", "draft"]
+
+
 def test_host_pep_fails_closed_for_unmapped_operation(db, monkeypatch):
     """An operation the host cannot map to a policy action is denied, not silently allowed.
 

@@ -15,6 +15,13 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from app.core.business_reply import (
+    PERMISSION_DENIED_REPLY,
+    PURCHASE_DRAFT_DENIED_REPLY,
+    UNCONFIRMED_REPLY,
+    is_permission_denial,
+    project_business_reply,
+)
 from app.core.cancellation import is_chat_turn_cancelled
 from app.core.capability_discovery import project_capability_manifest
 from app.core.capability_manifest import CapabilityManifestBuilder
@@ -27,6 +34,7 @@ from app.core.harness_attachments import (
     validated_task_image_payloads,
 )
 from app.core.published_deliverables import list_published_deliverables
+from app.core.purchase_draft_control import PurchaseDraftControl
 from app.core.harness_session_lease import (
     HarnessSessionLeaseLost,
     HarnessSessionLeaseStore,
@@ -199,6 +207,7 @@ class TurnCoordinator:
         self.capture_memory = getattr(owner, "_enqueue_memory_capture", None)
         self._legacy_capture = self.capture_memory
         self.response_generator = getattr(owner, "response_generator", None)
+        self.purchase_draft_control: PurchaseDraftControl | None = None
         from staffdeck_harness.modules.registry import peek_registry
 
         self.registry = peek_registry()
@@ -300,13 +309,7 @@ class TurnCoordinator:
     _SOP_ONLY_SUPERVISORS = frozenset({"sop.output_supervisor", "handoff.detect"})
 
     def supervision_required(self, skill) -> bool:
-        """Must the final reply be buffered until output supervision has seen it?
-
-        Only when a turn_stopping hook exists that can actually refuse or rewrite it: any hook
-        while an SOP is active, or a non-built-in hook in ordinary conversation. Otherwise the
-        reply streams to the client as it is generated, exactly as before the module runtime
-        existed. ``supervise_reply`` still runs afterwards (it is a passthrough in that case).
-        """
+        """Check whether installed hooks can refuse or rewrite the final reply."""
 
         if self.registry is None or getattr(self, "snapshot", None) is None:
             return False
@@ -321,8 +324,8 @@ class TurnCoordinator:
             return True
         return any(h not in self._SOP_ONLY_SUPERVISORS for h in handlers)
 
-    def supervise_reply(self, request, session, reply: str, skill, step_result) -> str:
-        if self.registry is None or getattr(self, "snapshot", None) is None:
+    def supervise_reply(self, request, session, reply: str, skill, step_result, *, allow_handoff=True) -> str:
+        if not self.supervision_required(skill):
             return reply
         from staffdeck_harness.composition.compiler import compile_hooks
         from staffdeck_harness.contracts.hooks import HookContext
@@ -361,7 +364,7 @@ class TurnCoordinator:
             if not replacement.success or not isinstance(replacement.data, str):
                 raise ModuleSdkError("invalid final output projection", code="OUTPUT_DENIED")
             reply = replacement.data
-        if decision.handoff:
+        if decision.handoff and allow_handoff:
             self.services.create_human_handoff_request(
                 request.tenant_id,
                 session,
@@ -437,6 +440,10 @@ class TurnCoordinator:
         execution_message = (
             slash_command_message(self.slash_command) if self.slash_command else request.message
         )
+        # Use the actual user text, after parsing any explicit slash command and
+        # before adding channel context or involving the planner.
+        confirmation = self.slash_command.prompt if self.slash_command else request.message
+        self.purchase_draft_control = PurchaseDraftControl.from_user_message(confirmation)
         if request.context_injection:
             execution_message = f"{request.context_injection.rstrip()}\n\n{execution_message}"
         execution_request = request.model_copy(
@@ -574,6 +581,13 @@ class TurnCoordinator:
                     "execution_engine": "harness_v3",
                 },
             )
+        if self.purchase_draft_control is not None:
+            # A purchase confirmation stays under the original turn's tool constraint.
+            plan = plan.model_copy(update={"task_frames": [
+                frame.model_copy(update={"execution_target": "self", "assignee_agent_id": None})
+                if frame.execution_target == "team_member" else frame
+                for frame in plan.task_frames
+            ]})
         router_decision = turn_plan_router_decision(plan)
         self.events.record(
             request.tenant_id,
@@ -668,7 +682,6 @@ class TurnCoordinator:
         last_skill: Skill | None = None
 
         for record_index, row in enumerate(records):
-            self._allow_frame_stream = len(records) == 1
             self._renew_session_lease()
             if remaining_turn_actions <= 0:
                 deferred_rows = records[record_index:]
@@ -825,25 +838,21 @@ class TurnCoordinator:
             request.tenant_id, session.active_skill_id, session.agent_id
         )
         self._renew_session_lease()
-        reply = _single_task_reply(execution_results)
+        permission_denials = [r for r in execution_results if is_permission_denial(r.error)]
+        reply_results = [r for r in execution_results if not is_permission_denial(r.error)]
+        reply = _single_task_reply(reply_results)
         if team_publish_result is not None and not execution_results:
             task_count = len(team_publish_result.task_ids)
             reply = f"已完成 {task_count} 个团队任务的拆分与派发。"
         is_handoff = any(result.status == "handoff" for result in execution_results)
-        # Stream as we generate unless a supervision hook may refuse/rewrite the final text; in
-        # that case buffer, supervise, then emit — never stream text that may be withdrawn.
-        supervised = self.supervision_required(response_skill)
         streamed_parts = [str(getattr(result, "streamed_reply", "") or "") for result in execution_results]
-
-        def stream_public_text(chunk: str) -> None:
-            self.services.stream_sink.on_delta(chunk)
-            streamed_parts.append(chunk)
 
         if is_handoff:
             # Handoff is now queued for a human; do not let the execution model
             # describe the missing native channel as if the request failed.
             reply = "已为你提交人工处理请求，请稍候，工作人员会尽快回复。"
-        elif reply is None:
+        elif reply is None and (reply_results or not permission_denials):
+            denied_frame_ids = {r.task_frame_id for r in permission_denials}
             response_args = (
                 execution_request.message,
                 session,
@@ -855,31 +864,36 @@ class TurnCoordinator:
                 self.services.get_persona_prompt(request.tenant_id, session.agent_id),
                 memory_context,
                 conversation_context,
-                execution_payloads,
+                [p for p in execution_payloads if p.get("task_frame_id") not in denied_frame_ids],
             )
             if self.services.stream_sink is not None:
                 generate_live = getattr(self.response_generator, "generate_with_stream", None)
                 if callable(generate_live):
-                    reply = generate_live(
-                        *response_args, on_delta=None if supervised else stream_public_text
-                    )
+                    reply = generate_live(*response_args, on_delta=None)
                 else:
-                    parts: list[str] = []
-                    for chunk in self.response_generator.generate_stream(*response_args):
-                        parts.append(chunk)
-                        if not supervised:
-                            stream_public_text(chunk)
-                    reply = "".join(parts).strip()
+                    reply = "".join(self.response_generator.generate_stream(*response_args)).strip()
             else:
                 reply = self.response_generator.generate(*response_args)
         self._renew_session_lease()
-        reply, citations = compact_knowledge_citation_labels(reply, citations)
-        reply = self.supervise_reply(request, session, reply, response_skill, last_step_result)
+        reply, citations = compact_knowledge_citation_labels(reply or "", citations)
+        if reply:
+            reply = self.supervise_reply(
+                request, session, reply, response_skill, last_step_result,
+                allow_handoff=not permission_denials,
+            )
+            reply = project_business_reply(reply)
+        if permission_denials:
+            notices = dict.fromkeys(r.reply_fragment for r in permission_denials)
+            reply = "\n\n".join(filter(None, (reply, *notices)))
         execution_error = next((r.error for r in execution_results
-            if r.status in {"failed", "action_budget"} and isinstance(r.error, dict) and r.error.get("code")), None)
+            if r.status in {"failed", "action_budget"} and isinstance(r.error, dict)
+            and r.error.get("code") and not is_permission_denial(r.error)), None)
         runtime_error_code = str(execution_error["code"]) if execution_error else None
         if execution_error:
-            reply += f"\n\n本次执行未完成（{runtime_error_code}）：{execution_error.get('message') or '请查看执行记录'}"
+            if len(execution_results) == 1:
+                reply = UNCONFIRMED_REPLY
+            elif UNCONFIRMED_REPLY not in reply:
+                reply = f"{reply}\n\n{UNCONFIRMED_REPLY}".strip()
         if self.services.stream_sink is not None:
             from app.core.reply_stream import reconcile_reply
 
@@ -1162,6 +1176,18 @@ class TurnCoordinator:
                 step_timeout_seconds=step_timeout_seconds,
                 checkpoint=loop_checkpoint,
             )
+            if is_permission_denial(result.error):
+                # A confirmed permission refusal ends this task before either
+                # conversation routing or SOP transitions can create a handoff.
+                result.status = "failed"
+                result.reply_fragment = (
+                    PURCHASE_DRAFT_DENIED_REPLY
+                    if result.error.get("message") == PURCHASE_DRAFT_DENIED_REPLY
+                    else PERMISSION_DENIED_REPLY
+                )
+                result.next_step_id = None
+                result.slot_updates = {}
+                result.structured_result = None
             if request.channel == "human_handoff_resume" and result.status == "handoff":
                 # The human reply is already the handoff completion signal. Do not
                 # re-enter the same terminal handoff node during the resume turn.
@@ -1210,6 +1236,10 @@ class TurnCoordinator:
             )
             results.append(result)
             remaining_actions -= max(1, result.action_count)
+
+            if is_permission_denial(result.error):
+                last_step_result = _step_result(result)
+                break
 
             if deferred_continuation:
                 # The previous SOP step was already committed and moved the
@@ -1620,7 +1650,7 @@ def _defer_failed_step_after_completed_checkpoint(
     and resumable at the already-persisted next step.
     """
 
-    if result.status != "failed":
+    if result.status != "failed" or is_permission_denial(result.error):
         return result
     checkpoint = next(
         (

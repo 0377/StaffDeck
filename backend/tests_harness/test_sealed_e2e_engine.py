@@ -473,17 +473,16 @@ def test_real_engine_uses_external_staff_and_catalog_without_local_resource_rows
 
 
 @pytest.mark.parametrize("native", [False, True])
-def test_web_sse_entry_projects_only_public_reply_before_completion(db, fake_model, monkeypatch, native):
-    """Exercise chat_stream's actual background worker and persisted SSE relay, not a sink stub."""
+def test_web_sse_checks_reply_after_frame_before_turn_completion(db, fake_model, monkeypatch, native):
+    """Run the real SSE relay and assert that draft model text cannot reach the user."""
     import asyncio
     from app.api import chat
     from app.db.models import AgentEvent
 
     model, base = fake_model
     agent, user = _seed(db, base)
+    original = model.reply
     if native:
-        original = model.reply
-
         def reply(body):
             if "TurnPlanner" in json.dumps(body.get("messages"), ensure_ascii=False):
                 return original(body)
@@ -492,6 +491,16 @@ def test_web_sse_entry_projects_only_public_reply_before_completion(db, fake_mod
             return [_chunk("native", {"content": c}) for c in text] + [_chunk("native", {}, "stop")]
 
         model.reply = reply
+    else:
+        def reply_with_diagnostics(body):
+            chunks = original(body)
+            for chunk in chunks:
+                delta = chunk["choices"][0]["delta"]
+                if "自签收之日起" in (delta.get("content") or ""):
+                    delta["content"] += "（fde_mcp.submission_get）"
+            return chunks
+
+        model.reply = reply_with_diagnostics
     monkeypatch.setattr(chat, "engine", db.get_bind())
     monkeypatch.setattr(chat, "_schedule_session_title_summary", lambda *a, **k: None)
     response = chat.chat_stream(ChatTurnRequest(
@@ -518,17 +527,20 @@ def test_web_sse_entry_projects_only_public_reply_before_completion(db, fake_mod
         elif event == "stream_replace":
             public = data["content"]
         assert '"decision"' not in public and '"action"' not in public
+        assert "fde_mcp" not in public
     assert public == final["reply"]
     assert "model_text_delta" not in [event for event, _ in frames]
     rows = db.exec(select(AgentEvent).where(AgentEvent.session_id == final["session_id"])).all()
     deltas = [r for r in rows if r.event_type == "stream_delta"]
     finished = next(r for r in rows if r.event_type == "task_frame_finished")
-    assert deltas
+    assert len(deltas) == 1
+    assert deltas[0].created_at >= finished.created_at
+    assert next(i for i, (e, _) in enumerate(frames) if e == "stream_delta") < next(
+        i for i, (e, _) in enumerate(frames) if e == "complete"
+    )
     if native:
         assert public == "请补充订单日期。"
-        assert len(deltas) == 1
     else:
-        assert min(r.created_at for r in deltas) < finished.created_at
         assert "7" in public
 
 
