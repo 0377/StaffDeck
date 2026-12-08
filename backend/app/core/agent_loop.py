@@ -1327,6 +1327,8 @@ class AgentLoop:
         )
         if not self.stream_delivery_succeeded:
             stage_channel_delivery(self.db, chat_session, assistant_message)
+        elif chat_session.channel == "wecom" and assistant_metadata.get("harness_artifacts"):
+            stage_channel_delivery(self.db, chat_session, assistant_message, text_delivered=True)
         event_payload: dict[str, Any] = {
             "message_id": assistant_message.id,
             "assistant_message_id": assistant_message.id,

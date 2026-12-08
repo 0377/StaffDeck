@@ -3,6 +3,8 @@ from __future__ import annotations
 from app.channels.storage import channel_session
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import queue
@@ -13,6 +15,7 @@ from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 from urllib.parse import unquote, urlparse
+from uuid import uuid4
 
 import httpx
 from sqlalchemy import update
@@ -1193,6 +1196,59 @@ class WeComAdapter(ManagedIngressLifecycle):
             body = {"msgtype": "markdown", "markdown": {"content": chunk}}
             future = asyncio.run_coroutine_threadsafe(client.send_message(chat_id, body), loop)
             future.result(timeout=SEND_TIMEOUT_SECONDS)
+
+    def send_file(self, binding: ChannelBinding, recipient: str, filename: str, data: bytes) -> None:
+        """用当前已认证长连接上传临时素材，再向原私聊发送企微文件卡片。"""
+        from app.channels import get_wecom_stream_manager
+        from app.channels.wecom_reimbursement import FileDeliveryRejected
+
+        stream = get_wecom_stream_manager().get_stream(binding.id)
+        if not stream:
+            raise RuntimeError("企微连接未就绪，文件将稍后重试")
+        ensure_channel_media_size(len(data))
+        client, loop = stream
+
+        async def upload():
+            # 当前 Python SDK 的通用 reply 支持自定义命令，沿用官方长连接素材协议。
+            async def request(command, body):
+                frame = {"headers": {"req_id": f"{command}_{uuid4().hex}"}}
+                return await client.reply(frame, body, command)
+
+            chunk_size = 512 * 1024
+            count = (len(data) + chunk_size - 1) // chunk_size
+            init = await request("aibot_upload_media_init", {
+                "type": "file", "filename": filename, "total_size": len(data), "total_chunks": count,
+                "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+            })
+            upload_id = (init.get("body") or {}).get("upload_id")
+            if not upload_id:
+                raise RuntimeError("企微文件上传未返回素材任务")
+            for index in range(count):
+                block = data[index * chunk_size:(index + 1) * chunk_size]
+                await request("aibot_upload_media_chunk", {
+                    "upload_id": upload_id, "chunk_index": index, "base64_data": base64.b64encode(block).decode("ascii"),
+                })
+            finish = await request("aibot_upload_media_finish", {"upload_id": upload_id})
+            media_id = (finish.get("body") or {}).get("media_id")
+            if not media_id:
+                raise RuntimeError("企微文件上传未生成素材")
+            try:
+                await client.send_message(recipient, {"msgtype": "file", "file": {"media_id": media_id}})
+            except Exception:
+                # 发送请求可能已到达企微，未知回执不自动重发文件卡片。
+                raise FileDeliveryRejected("企微文件发送结果未确认，请查看当前会话") from None
+
+        future = asyncio.run_coroutine_threadsafe(upload(), loop)
+        try:
+            future.result(timeout=90)
+        except TimeoutError:
+            future.cancel()
+            raise FileDeliveryRejected("企微文件发送超时，请查看当前会话") from None
+        except FileDeliveryRejected:
+            raise
+        except Exception:
+            # 素材上传失败可安全重试，回执细节可能含内部身份或素材标识。
+            raise RuntimeError("企微临时素材上传失败") from None
 
     def create_stream_reply(
         self,
