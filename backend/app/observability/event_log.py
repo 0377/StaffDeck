@@ -65,7 +65,7 @@ class EventLog:
         *,
         identity: Any = None,
         services: Any = None,
-    ) -> AgentEvent:
+    ) -> AgentEvent | None:
         """持久化执行进度；不得让日志写入影响主执行事务。"""
         from staffdeck_harness.runtime.services import runtime_services
         # 每条进度使用新事务，避免 SQLite 旧读快照升级写事务失败后污染主会话。
@@ -95,8 +95,12 @@ class EventLog:
                 # 不吞掉其他数据库错误，也不重放业务操作。
                 code = getattr(exc.orig, "sqlite_errorcode", 0)
                 if (not isinstance(exc.orig, sqlite3.Error)
-                        or (code & 0xFF) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                        or monotonic() >= deadline):
+                        or (code & 0xFF) not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}):
                     raise
+                if monotonic() >= deadline:
+                    # 进度是独立的观测记录。锁超过重试窗口时保留服务端诊断，继续主任务。
+                    logger.warning("跳过被 SQLite 锁阻塞的进度写入 event_type=%s sqlite_code=%s",
+                                   event_type, code)
+                    return None
                 sleep(delay)
                 delay = min(delay * 2, 0.2)

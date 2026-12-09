@@ -13,6 +13,7 @@ from sqlmodel import Session, select
 from app.channels.adapters.base import channel_reaction_token
 from app.channels.service_durable_inbox import reaction_target
 from app.channels.service_identity import external_account_scope
+from app.channels.wecom_reimbursement import FILES_KIND
 from app.config import get_settings
 from app.db import engine
 from app.db.models import (
@@ -157,7 +158,7 @@ def _find_active_binding_for_agent(db: Session, chat_session: ChatSession) -> Ch
     return None
 
 
-def stage_channel_delivery(db: Session, chat_session: ChatSession, message: Message) -> None:
+def stage_channel_delivery(db: Session, chat_session: ChatSession, message: Message, *, text_delivered=False) -> None:
     """把 assistant 回复登记为渠道 outbox 投递（随主事务提交，不单独 commit）。
 
     Web 会话不受渠道 staging 影响；渠道会话必须留下 delivery 或让事务失败。
@@ -219,6 +220,12 @@ def stage_channel_delivery(db: Session, chat_session: ChatSession, message: Mess
             db.flush()
         target = _immutable_delivery_target(db, binding, chat_session, message)
         idempotency_key = _reply_idempotency_key(db, binding.id, message)
+        if binding.channel == "wecom" and (message.metadata_json or {}).get("harness_artifacts"):
+            from app.channels.wecom_reimbursement import stage_files
+
+            stage_files(db, binding, chat_session, message, _message_client_turn_id(db, message), idempotency_key)
+        if text_delivered:
+            return
         existing = db.exec(
             select(ChannelDelivery).where(
                 ChannelDelivery.idempotency_key == idempotency_key
@@ -522,7 +529,7 @@ def _deliver_one_locked(db: Session, delivery: ChannelDelivery) -> None:
             last_error="remote_state_unknown",
         )
         return
-    if delivery.kind == "reply":
+    if delivery.kind in {"reply", FILES_KIND}:
         chat_session = db.get(ChatSession, delivery.session_id)
         invalid_session = (
             not chat_session
@@ -548,7 +555,11 @@ def _deliver_one_locked(db: Session, delivery: ChannelDelivery) -> None:
         authorize_send(binding, cleanup=allow_inactive_reaction)
         target = dict(delivery.target_json or {})
         sent_message_id: str | None = None
-        if delivery.kind == "reaction_add":
+        if delivery.kind == FILES_KIND:
+            from app.channels.wecom_reimbursement import send_file
+
+            send_file(db, adapter, binding, chat_session, delivery)
+        elif delivery.kind == "reaction_add":
             add_reaction = getattr(adapter, "add_reaction", None)
             if not callable(add_reaction):
                 raise RuntimeError("渠道适配器不支持 reaction")
@@ -597,13 +608,17 @@ def _deliver_one_locked(db: Session, delivery: ChannelDelivery) -> None:
             delay = min(2**delivery.attempts, 300)
             status = "pending"
             next_attempt_at = utc_now() + timedelta(seconds=delay)
-        _finish_delivery_claim(
+        finished = _finish_delivery_claim(
             db,
             delivery,
             status=status,
             last_error=last_error,
             next_attempt_at=next_attempt_at,
         )
+        if finished and status == "failed" and delivery.kind == FILES_KIND:
+            from app.channels.wecom_reimbursement import stage_failure_notice
+
+            stage_failure_notice(db, binding, chat_session, delivery)
         logger.warning("渠道投递失败(第 %s 次) delivery=%s: %s", delivery.attempts, delivery.id, exc)
         return
     # handoff_notice/handoff_ack 投递成功后,把飞书返回的 message_id 回写到 delivery;

@@ -1,7 +1,10 @@
 """Public reply projection, separate from model traces and runtime control messages."""
 
 from collections.abc import Callable
+import re
 from typing import Any
+
+_POSSIBLE_CONTROL_LINE = re.compile(r"^[ \t]*[\{`]", re.MULTILINE)
 
 
 class ReplyStream:
@@ -42,19 +45,28 @@ class PublicTextProjection:
     def __init__(self, emit: Callable[[str], None]):
         self.emit = emit
         self.pending = ""
-        self.plain = False
+        self.line_start = True
+        self.buffered = False
 
     def feed(self, text: str) -> None:
-        if self.plain:
-            self.emit(text)
+        if self.buffered:
             return
-        self.pending += text
-        prefix = self.pending.lstrip()
-        if not prefix or prefix.startswith(("{", "`")):
+        # 即使正文已开始，也要检查新的行首。末尾的 finish JSON 可能在独立一行出现。
+        prefix = "" if self.line_start else "x"
+        chunk = prefix + self.pending + text
+        control = _POSSIBLE_CONTROL_LINE.search(chunk)
+        if control:
+            visible = chunk[len(prefix):control.start()]
+            if visible:
+                self.emit(visible)
+            self.buffered = True
             return
-        self.plain = True
-        self.emit(self.pending)
-        self.pending = ""
+        last_line = chunk.rsplit("\n", 1)[-1]
+        self.line_start = not last_line.strip()
+        self.pending = last_line if self.line_start else ""
+        visible = chunk[len(prefix):len(chunk) - len(self.pending)]
+        if visible:
+            self.emit(visible)
 
 
 def reconcile_reply(sink: Any, reply: str, streamed: str = "") -> None:
