@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://staffdeck.openbmb.cn/"><img src="https://img.shields.io/badge/Website-staffdeck.openbmb.cn-FF6B35?style=flat-square&logo=googlechrome&logoColor=white" alt="Official Website"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_3.0-blue.svg?style=flat-square" alt="License"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License"/></a>
   <a href="https://github.com/OpenBMB/StaffDeck/stargazers"><img src="https://img.shields.io/github/stars/OpenBMB/StaffDeck?style=flat-square" alt="Stars"/></a>
   <br/>
   <a href="#-联系我们"><img src="https://img.shields.io/badge/Discord-社群-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"/></a>
@@ -243,6 +243,14 @@ curl.exe http://127.0.0.1:5173/api/health
 
 ## 核心流程
 
+### 个人分身
+
+打开「我的数字员工 → 创建新员工 → 个人分身」。选择飞书或钉钉并用自己的账号授权，StaffDeck 会自动查找你自己创建、近 30 天编辑过的文档。钉钉支持在线文字文档。也可以直接添加本地 TXT、Markdown 文件。核对工作画像、SOP 和技能草稿后即可创建。
+
+开启自动学习后，StaffDeck 会定期检查新文档和已有资料的变化，在「同步自己」中提供待核对的更新。分身默认由创建者本人使用，也可向选定同事共享站内对话。
+
+首次连接钉钉时，StaffDeck 会下载并校验官方 DWS 命令行工具。离线部署可配置 \`DINGTALK_CLI_BINARY_PATH\` 指向已安装的 DWS。组织限制 CLI 访问时，由钉钉管理员开通。
+
 1. **创建数字员工**：设置职位、岗位边界、服务风格、创建者与访问范围。
 2. **配置员工能力**：从广场复制或自行创建知识库、通用技能、SOP 与工具，不修改广场原件。
 3. **发起会话**：从数字员工广场或员工列表进入；发送首条消息后持久化正式 Session。
@@ -319,6 +327,12 @@ StaffDeck/
 广场资源是可复用模板。普通用户可将有权限的资源复制或绑定到自己的员工，原始资源仍由创建者与管理员权限保护。
 </details>
 
+<details>
+<summary><strong>之前部署的版本，怎么升级到最新 release？</strong></summary>
+
+客户端安装版：下载最新安装包覆盖安装即可，数据目录不受影响，首次启动时会自动完成数据库结构升级。源码部署：备份数据目录、`backend/skill_agent_loop.db` 和 `backend/.env`，更新代码后，用 `scripts/dev_up.sh` 重启；`staffdeck serve` 方式需先运行 `python3 prepare.py`。详细步骤见[升级指南](docs/upgrade-guide.md)（英文）。
+</details>
+
 ## 路线图
 
 - [ ] 群聊，多数字员工沟通/分工
@@ -329,11 +343,7 @@ StaffDeck/
 
 # 💬 联系我们
 - 关于技术问题及功能请求，请提交 [GitHub Issues](https://github.com/OpenBMB/StaffDeck/issues)。
-- 商业授权请填写[飞书问卷](https://modelbest.feishu.cn/share/base/form/shrcnLAF6EpCi8lXhTS3VYnWc4g)
-- 为了商业合作，请联系：
-  ```
-  agentverse@modelbest.cn
-  ```
+- 我们暂时停止了商业合作。
 - 欢迎加入我们的社区与我们交流：
 
 <table width="100%">
@@ -393,7 +403,9 @@ StaffDeck/
 
 ## 许可证
 
-本项目基于 GNU Affero General Public License v3.0 开源。
+本项目基于 [Apache License 2.0](LICENSE) 开源。
+
+随附第三方组件保留各自的许可证。
 
 ## 致谢
 

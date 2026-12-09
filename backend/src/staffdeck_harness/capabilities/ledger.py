@@ -26,7 +26,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic, sleep
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -47,6 +47,7 @@ NOT_SENT_CODES = frozenset(
         "UNSUPPORTED_CAPABILITY", "PROVIDER_INVALID", "PROVIDER_UNAUTHORIZED", "ENGINE_UNAVAILABLE",
         "PROVIDER_UNAVAILABLE", "PROVIDER_VERSION_CHANGED", "PROVIDER_CONFLICT",
         "SOURCE_UNAVAILABLE", "RESOURCE_UNAVAILABLE", "RESOURCE_CONTRACT_INVALID",
+        "GUARDED_HTTP_NOT_SENT", "SCHEMA_INVALID",
     }
 )
 
@@ -187,7 +188,8 @@ class InvocationLedger:
         self.db.refresh(row)
         return LedgerEntry(row=row, invocation=invocation)
 
-    def finish(self, entry: LedgerEntry, result: ModuleResult, *, cache_result: bool = True) -> Receipt:
+    def finish(self, entry: LedgerEntry, result: ModuleResult, *, cache_result: bool = True,
+               on_unknown: Callable[[], None] | None = None) -> Receipt:
         row = entry.row
         # Normalize before persistence, but classify execution from the provider's
         # original outcome. A bad output must never release an executed write claim.
@@ -214,11 +216,15 @@ class InvocationLedger:
         changes.update(status=status, result_json=_audit(payload),
                        response_cache_json=payload if status == "completed" and cache_result else {},
                        finished_at=now, updated_at=now)
-        self._commit_record(row, changes, expected_status="started")
+        self._commit_record(
+            row, changes, expected_status="started",
+            before_commit=on_unknown if status == "outcome_unknown" else None,
+        )
         return entry.receipt
 
     def _commit_record(self, row: HarnessInvocationRecord, changes: Mapping[str, Any] | None = None,
-                       *, expected_status: str | None = None) -> None:
+                       *, expected_status: str | None = None,
+                       before_commit: Callable[[], None] | None = None) -> None:
         # 锁冲突只重放本地回执，保留已取得的业务结果，绝不再调用 provider。
         fields = dict(changes or {})
         record_id = row.id
@@ -241,6 +247,9 @@ class InvocationLedger:
                         if result.rowcount != 1:
                             self.db.rollback()
                             raise OutcomeUnknown("回执状态已由其他任务更新，请读取原调用状态。")
+                if before_commit is not None:
+                    # 人工接管记录和未知回执在同一事务中写入，回滚后只重试本地记录。
+                    before_commit()
                 self.db.commit()
                 if deadline is not None and expected_status is not None:
                     self.db.expire(row)

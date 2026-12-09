@@ -191,9 +191,11 @@ class ToolFacade:
         op = {"http": "tool.invoke/v1", "mcp": "mcp.invoke/v1", "a2a": "a2a.invoke/v1"}.get(row.tool_type, "tool.invoke/v1")
         self.d.guard.require(self.d.security_context, op, ref)
         if row.tool_type == "mcp":
-            # 连接使用关系来自本次已绑定子工具，不要求公开接口不存在的服务器绑定。
             from app.tools.kr_mcp_resources import server_ref_for_tool
-            server_ref = server_ref_for_tool(db, ctx.tenant_id, row, agent=self.d.agent_row)
+
+            server_ref = server_ref_for_tool(
+                db, ctx.tenant_id, row, agent=self.d.agent_row, user_id=ctx.user_id, tool_ref=ref,
+            )
             self.d.guard.require(self.d.security_context, "mcp.invoke/v1", server_ref)
         remaining = self.d.remaining_seconds() if self.d.remaining_seconds else None
         result = ToolExecutor(db).execute(
@@ -201,6 +203,7 @@ class ToolFacade:
             ToolCall(name=row.name, arguments=args),
             active_skill_id=active_skill_id,
             agent_id=None if not ctx.agent_id or ctx.agent_id.endswith(":overall") else ctx.agent_id,
+            user_id=ctx.user_id if row.tool_type == "mcp" else None,
             session_id=ctx.session_id,
             invocation_id=inv.invocation_id,
             # 传递宿主生成的身份、运行和消息上下文，不从模型参数构造。

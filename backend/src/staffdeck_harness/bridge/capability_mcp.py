@@ -39,6 +39,7 @@ from mcp.server.lowlevel import Server
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import Request
 
+from app.computer_use import TOOL_NAMES, DesktopComputerUse, project_screenshots
 from staffdeck_harness.contracts.errors import OutcomeUnknown
 from staffdeck_harness.contracts.invocation import InvocationContext, ModuleResult
 
@@ -134,6 +135,7 @@ class _DropAccessRecordsFromThread(logging.Filter):
 class CapabilityMcpServer:
     def __init__(self, registry: ActivationRegistry, *, host: str = "127.0.0.1", port: int = 0):
         self.registry = registry
+        self.computer_use = DesktopComputerUse()
         self.host = host
         self.port = port
         self._server: uvicorn.Server | None = None
@@ -169,6 +171,19 @@ class CapabilityMcpServer:
         act.calls += 1
         trace_id = f"hcall_{act.calls}_{secrets.token_hex(4)}"
         inv_ctx = act.context_factory(trace_id) if act.context_factory is not None else None
+        if params.name in TOOL_NAMES:
+            host = act.host
+            turn = getattr(host, "computer_use", None)
+            if not turn or not host.computer_use_active():
+                return mt.CallToolResult(content=_text("Computer Use is not authorized for this turn."), isError=True)
+            result = await self.computer_use.invoke(
+                turn, inv_ctx, params.name, dict(params.arguments or {}),
+                lambda: act.host is host and host.computer_use_active(),
+            )
+            result, images = project_screenshots(result)
+            if images:
+                host.computer_use_images = images
+            return result
         loop = asyncio.get_running_loop()
         # The CapabilityHost is synchronous (SQLModel session); keep it off the event loop.
         try:

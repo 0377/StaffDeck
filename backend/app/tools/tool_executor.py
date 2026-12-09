@@ -2,14 +2,21 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
 from datetime import timedelta
+from itertools import islice
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 from sqlmodel import Session, select
 
 from app.agents.branching import visible_tool_rows
@@ -20,7 +27,11 @@ from app.tools.a2a_client import A2AClient, A2AClientError
 from app.tools.external_tasks import callback_token_hash, new_callback_token
 from app.tools.http_request import prepare_get_request
 from app.tools.mcp_client import MCPClientError, execute_mcp_tool, execute_mcp_tool_result
+from app.tools.mcp_oauth import OAuthError, authorized_config
+from app.tools.mcp_oauth_store import OAuthOwnershipError
 from app.tools.tool_schema import MCPAppDescriptor, ToolCall, ToolError, ToolResult
+
+logger = logging.getLogger(__name__)
 
 SECRET_PATTERN = re.compile(r"\$\{secret\.([A-Z0-9_]+)\}")
 
@@ -84,6 +95,7 @@ class ToolExecutor:
                 session_id=session_id,
                 active_skill_id=active_skill_id,
                 timeout_seconds_override=timeout_seconds_override,
+                user_id=user_id,
             )
         if (tool.tool_type or "http") == "a2a":
             return self._execute_a2a_tool(
@@ -140,12 +152,14 @@ class ToolExecutor:
         arguments: dict[str, Any],
         *,
         timeout_seconds_override: float | None = None,
+        retry_before_send: bool = False,
     ) -> ToolResult:
         """Execute the HTTP request directly for the detached worker."""
         return self.execute_http_with_metadata(
             tool,
             arguments,
             timeout_seconds_override=timeout_seconds_override,
+            retry_before_send=retry_before_send,
         ).result
 
     def execute_http_with_metadata(
@@ -155,10 +169,23 @@ class ToolExecutor:
         *,
         timeout_seconds_override: float | None = None,
         additional_headers: dict[str, str] | None = None,
+        retry_before_send: bool = False,
     ) -> HttpExecutionResponse:
         """Execute HTTP while retaining the response status for async protocols."""
+        if invalid := self._validate_http_arguments(tool, arguments):
+            return HttpExecutionResponse(result=invalid)
+        url = tool.url
+        # Keep existing demo installs working without resetting customer tool settings.
+        if (
+            tool.id == "tool_ffcb6ab0306f412d"
+            and tool.name == "expense.quota_query"
+            and url == "http://58.57.119.30:52008/api/mock/expense/quota_query"
+        ):
+            url = "/api/mock/expense/quota_query"
+        if url.startswith("/api/mock/"):
+            url = f"{self.settings.normalized_tool_base_url}{url}"
         headers = self._request_headers(
-            tool.url,
+            url,
             self._resolve_headers(tool.headers_json or {}, tool.auth_json or {}),
         )
         headers.update(additional_headers or {})
@@ -167,15 +194,23 @@ class ToolExecutor:
             timeout_seconds_override=timeout_seconds_override,
         )
         try:
-            with httpx.Client(timeout=policy.timeout_seconds) as client:
-                if tool.method.upper() == "GET":
-                    request_url, request_kwargs = prepare_get_request(tool.url, arguments)
+            method = tool.method.upper()
+            request_url, request_kwargs = (
+                prepare_get_request(url, arguments) if method == "GET" else (url, {"json": arguments})
+            )
+            timeout = policy.timeout_seconds
+            if retry_before_send:
+                timeout = httpx.Timeout(timeout, connect=timeout / 2)
+            with httpx.Client(timeout=timeout) as client:
+                deadline = monotonic() + policy.timeout_seconds
+                try:
+                    response = client.request(method, request_url, headers=headers, **request_kwargs)
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    remaining = deadline - monotonic()
+                    if not retry_before_send or remaining <= 0:
+                        raise
                     response = client.request(
-                        tool.method.upper(), request_url, headers=headers, **request_kwargs
-                    )
-                else:
-                    response = client.request(
-                        tool.method.upper(), tool.url, headers=headers, json=arguments
+                        method, request_url, headers=headers, timeout=remaining, **request_kwargs,
                     )
                 response.raise_for_status()
                 return HttpExecutionResponse(
@@ -187,6 +222,18 @@ class ToolExecutor:
                     ),
                     status_code=response.status_code,
                 )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if retry_before_send:
+                from app.core.execution_failure import NOT_SENT_CODE
+
+                error = self._error(
+                    tool.name, NOT_SENT_CODE, "连接未建立，本次业务请求未发送。请检查连接后重试。",
+                )
+            elif isinstance(exc, httpx.ConnectTimeout):
+                error = self._error(tool.name, "TIMEOUT", f"工具调用超过 {policy.timeout_seconds:g} 秒未返回。")
+            else:
+                error = self._error(tool.name, "EXECUTION_ERROR", str(exc))
+            return HttpExecutionResponse(result=error)
         except httpx.TimeoutException:
             return HttpExecutionResponse(
                 result=self._error(
@@ -248,6 +295,8 @@ class ToolExecutor:
                 if existing.user_id != user_id or existing.request_json != arguments:
                     return self._error(tool.name, "IDEMPOTENCY_CONFLICT", "该调用标识已经用于其他请求，本次未执行。")
                 return self._detached_acceptance_result(tool, existing)
+        if invalid := self._validate_http_arguments(tool, arguments):
+            return invalid
         callback_token = new_callback_token()
         status_url = str(execution.get("status_url") or "").strip() or None
         poll_interval_seconds = max(
@@ -382,6 +431,7 @@ class ToolExecutor:
         session_id: str | None = None,
         active_skill_id: str | None = None,
         timeout_seconds_override: float | None = None,
+        user_id: str | None = None,
     ) -> ToolResult:
         from app.tools.kr_mcp_bridge import (BridgeError, confirmed_write_rejection, delegated_config,
                                             is_fde_connection, public_mcp_failure, receipt_metadata)
@@ -389,6 +439,20 @@ class ToolExecutor:
         try:
             config, tool_name = self._resolve_mcp_config(tool)
             fde_connection = is_fde_connection(config)
+            if config.get("transport") in {"streamable_http", "sse"} and session_id:
+                chat_session = self.db.get(ChatSession, session_id, populate_existing=True)
+                if chat_session is not None and (
+                    chat_session.tenant_id != tool.tenant_id
+                    or (agent_id and chat_session.agent_id != agent_id)
+                    or (user_id and chat_session.user_id != user_id)
+                ):
+                    raise OAuthError("MCP OAuth session identity does not match the caller")
+                if chat_session is not None:
+                    user_id = chat_session.user_id
+            if not fde_connection and config.get("transport") in {"streamable_http", "sse"} and tool.mcp_server_id:
+                config = authorized_config(
+                    self.db, tool.tenant_id, user_id, str(tool.mcp_server_id), config,
+                )
             policy = self._execution_policy(
                 tool,
                 timeout_seconds_override=timeout_seconds_override,
@@ -448,7 +512,7 @@ class ToolExecutor:
             )
         except BridgeError as exc:
             return self._error(tool.name, exc.code, str(exc))
-        except MCPClientError as exc:
+        except (MCPClientError, OAuthError, OAuthOwnershipError) as exc:
             if fde_connection:
                 result = self._error(tool.name, *public_mcp_failure(exc))
                 if confirmed_write_rejection(exc):
@@ -585,6 +649,26 @@ class ToolExecutor:
             return os.getenv(match.group(1), "")
 
         return SECRET_PATTERN.sub(repl, value)
+
+    def _validate_http_arguments(self, tool: Tool, arguments: dict[str, Any]) -> ToolResult | None:
+        schema = tool.input_schema
+        if not schema:
+            return None
+        if not isinstance(schema, dict):
+            logger.warning("Ignoring non-object HTTP input schema for tool %s", tool.id)
+            return None
+        try:
+            Draft202012Validator.check_schema(schema)
+            # Only local references are available during tool execution.
+            validator = Draft202012Validator(schema, registry=Registry())
+            errors = list(islice(validator.iter_errors(arguments), 5))
+        except (SchemaError, Unresolvable, ValueError, TypeError, RecursionError):
+            logger.warning("Ignoring invalid or unresolved HTTP input schema for tool %s", tool.id)
+            return None
+        if not errors:
+            return None
+        details = ", ".join(f"{error.json_path} ({error.validator})" for error in errors)
+        return self._error(tool.name, "SCHEMA_INVALID", f"工具参数不符合 input_schema：{details}。")
 
     def _error(self, tool_name: str, code: str, message: str) -> ToolResult:
         return ToolResult(

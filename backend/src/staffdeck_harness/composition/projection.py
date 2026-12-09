@@ -70,6 +70,7 @@ def agent_ref(row: AgentProfile) -> ResourceRef:
         tenant_id=row.tenant_id,
         attributes={
             "owner_user_id": meta.get("owner_user_id"),
+            "personal_twin": row.is_personal_twin,
             "is_overall": bool(row.is_overall),
             "published_to_gallery": meta.get("published_to_gallery") is True,
             "shared_user_ids": tuple(meta.get("shared_user_ids") or ()),
@@ -170,6 +171,53 @@ def live_resource_ref(db: Session, tenant_id: str, resource_type: str, resource:
 
     binding = binding_for(db, tenant_id, agent.id if agent is not None else None, resource_type, str(resource.id))
     return bound_resource_ref(db, tenant_id, resource_type, resource, agent=agent, binding=binding)
+
+
+def related_mcp_server_ref(
+    db: Session, tenant_id: str, server: MCPServer, tool: Tool, tool_ref: ResourceRef,
+    *, agent: AgentProfile | None, user_id: str | None, allow_bound_child: bool = False,
+) -> ResourceRef:
+    """投影已授权子工具的连接权限，保留个人 OAuth 和显式服务器绑定的限制。"""
+    from dataclasses import replace
+
+    from app.tools.mcp_oauth_store import OAuthOwnershipError, load_credentials
+
+    # A deleted parent binding is still an explicit restriction for this path.
+    binding = db.exec(select(AgentResourceBinding).where(
+        AgentResourceBinding.tenant_id == tenant_id,
+        AgentResourceBinding.agent_id == agent.id,
+        AgentResourceBinding.resource_type == "mcp_server",
+        AgentResourceBinding.resource_id == server.id,
+    )).first() if agent else None
+    ref = bound_resource_ref(db, tenant_id, "mcp_server", server, agent=agent, binding=binding)
+    if (binding is not None or not tool.enabled or not server.enabled
+            or tool.mcp_server_id != server.id or tool.tenant_id != tenant_id
+            or server.tenant_id != tenant_id):
+        return ref
+    try:
+        credentials = (
+            load_credentials(db, tenant_id, user_id, server.id)
+            if user_id and server.transport in {"streamable_http", "sse"} else None
+        )
+    except OAuthOwnershipError:
+        return ref
+    # 旧的共享连接可沿用子工具授权，已发起或撤销的个人授权必须由该用户重新完成。
+    if credentials is None and not allow_bound_child:
+        return ref
+    if credentials is not None and not (credentials.get("tokens") or {}).get("access_token"):
+        return ref
+
+    attributes = tool_ref.attributes
+    if attributes.get("binding_status") == "active" and (
+        attributes.get("private_to_agent") or attributes.get("open_gallery")
+    ):
+        return replace(ref, attributes={
+            **ref.attributes, "binding_status": "active", "private_to_agent": True,
+            "via_tool_id": tool.id,
+        })
+    if attributes.get("open_gallery") and attributes.get("agent_is_overall"):
+        return replace(ref, attributes={**ref.attributes, "open_gallery": True, "via_tool_id": tool.id})
+    return ref
 
 
 def agent_bindings(db: Session, tenant_id: str, agent_id: str, resource_type: str | None = None) -> list[AgentResourceBinding]:

@@ -75,7 +75,14 @@ from app.session.session_schema import (
     StepAgentResult,
 )
 from app.tools.tool_schema import ToolResult
-from staffdeck_harness.contracts.errors import EngineStoragePermissionDenied
+from staffdeck_harness.contracts.errors import EngineStoragePermissionDenied, EngineUnavailable
+from staffdeck_harness.public_output import (
+    EXECUTION_FAILED,
+    EXECUTION_FAILURE,
+    EXECUTION_START_FAILED,
+    START_FAILURE,
+    assistant_output,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -279,17 +286,24 @@ class AgentLoop:
             self.db.commit()  # close() rolls back its caller transaction before releasing the lease
             reply = format_runtime_failure_reply(runtime_error_code)
         except Exception as exc:  # noqa: BLE001 - report any runtime failure through the turn boundary
-            storage_error = isinstance(exc, EngineStoragePermissionDenied)
             database_error = runtime_storage_error_code(exc)
             if database_error:
-                # SQLAlchemy 执行失败后必须先回滚，才能记录中断并结束会话。
+                # 数据库异常后恢复会话事务，才能安全记录失败并结束本轮。
                 self.db.rollback()
             exception_code = getattr(exc, "code", None)
             if is_permission_denial({"code": exception_code}):
                 runtime_error_code = "PERMISSION_DENIED"
+            elif database_error:
+                runtime_error_code = database_error
+            elif isinstance(exc, EngineStoragePermissionDenied):
+                runtime_error_code = exc.code
+            elif isinstance(exc, EngineUnavailable):
+                runtime_error_code = EXECUTION_START_FAILED
             else:
-                runtime_error_code = exc.code if storage_error else database_error or "HARNESS_V3_ERROR"
-            detail = public_error_detail(exc)
+                runtime_error_code = EXECUTION_FAILED
+                logger.error("StaffDeck 执行失败 (%s)", type(exc).__name__)
+            reply = assistant_output(format_runtime_failure_reply(runtime_error_code), runtime_error_code)
+            detail = public_error_detail(exc) if database_error else reply
             chat_session = engine.session
             user_message_id = engine.user_message_id
             engine.mark_interrupted(runtime_error_code, detail)
@@ -301,7 +315,6 @@ class AgentLoop:
                 {"code": runtime_error_code, "message": detail},
             )
             self.db.commit()
-            reply = format_runtime_failure_reply(runtime_error_code)
         finally:
             terminal_record = getattr(engine, "turn_record", None)
             terminal_session = getattr(engine, "session", None)
@@ -1293,6 +1306,7 @@ class AgentLoop:
         metadata = self._assistant_message_metadata(step_result, chat_session, source_message)
         if assistant_metadata_override:
             metadata = {**metadata, **dict(assistant_metadata_override)}
+        reply = assistant_output(reply, metadata.get("runtime_error_code"))
         reply = restore_truncated_atomic_references(reply, metadata.get("knowledge_citations"))
         reply = self._normalize_reply_citation_labels(reply, metadata.get("knowledge_citations"))
         reply = self._strip_trailing_citation_summary(reply)

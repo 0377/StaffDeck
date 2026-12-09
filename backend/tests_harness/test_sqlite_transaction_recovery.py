@@ -93,8 +93,9 @@ def test_exhausted_trace_retry_keeps_the_primary_turn_usable(engine, monkeypatch
 
 
 @pytest.mark.parametrize("reconciled_while_waiting", [False, True])
+@pytest.mark.parametrize("confirmed_result", [True, False])
 def test_ledger_persists_an_existing_tool_result_after_a_real_writer_conflict(
-    engine, reconciled_while_waiting,
+    engine, reconciled_while_waiting, confirmed_result,
 ):
     from app.db.models import HarnessInvocationRecord
     from staffdeck_harness.capabilities.ledger import InvocationLedger
@@ -112,7 +113,13 @@ def test_ledger_persists_an_existing_tool_result_after_a_real_writer_conflict(
 
         def provider():
             executions.append(1)
-            return ModuleResult.ok({"version": 2})
+            if confirmed_result:
+                return ModuleResult.ok({"version": 2})
+            return ModuleResult.fail("NETWORK_TIMEOUT", "回执超时")
+
+        def on_unknown():
+            # 用同一数据库事务记录接管请求，验证重试不会丢失或重复登记。
+            db.add(AgentEvent(tenant_id="t", session_id="s", event_type="handoff_requested"))
 
         result = provider()
         locked, release = Event(), Event()
@@ -136,12 +143,15 @@ def test_ledger_persists_an_existing_tool_result_after_a_real_writer_conflict(
         try:
             if reconciled_while_waiting:
                 with pytest.raises(OutcomeUnknown):
-                    ledger.finish(entry, result)
+                    ledger.finish(entry, result, on_unknown=on_unknown)
                 assert db.get(HarnessInvocationRecord, ledger_id).status == "outcome_unknown"
             else:
-                receipt = ledger.finish(entry, result)
-                assert receipt.status == "completed"
-                assert db.exec(select(HarnessInvocationRecord)).one().response_cache_json["data"] == {"version": 2}
+                receipt = ledger.finish(entry, result, on_unknown=on_unknown)
+                assert receipt.status == ("completed" if confirmed_result else "outcome_unknown")
+                if confirmed_result:
+                    assert db.exec(select(HarnessInvocationRecord)).one().response_cache_json["data"] == {"version": 2}
+            handoff_count = int(not reconciled_while_waiting and not confirmed_result)
+            assert len(db.exec(select(AgentEvent)).all()) == handoff_count
             assert release.is_set(), "必须触发真实 SQLite 写锁冲突"
             assert executions == [1]
         finally:

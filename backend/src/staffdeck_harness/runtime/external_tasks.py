@@ -23,7 +23,8 @@ def local_definition(db, inv, *, active_sop_id=None):
     if denied is not None:
         raise ModuleSdkError(denied.error.message, code=denied.error.code)
     return HttpTaskDefinition(row.name, row.url, row.method, row.headers_json or {},
-        row.auth_json or {}, (row.config_json or {}).get("execution") or {})
+        row.auth_json or {}, (row.config_json or {}).get("execution") or {},
+        input_schema=row.input_schema or {})
 
 
 def transient_tool(definition, tenant_id, tool_id):
@@ -37,11 +38,11 @@ def transient_tool(definition, tenant_id, tool_id):
     return ResolvedHttpTool(id=tool_id, tenant_id=tenant_id, name=definition.name,
         method=definition.method, url=definition.url,
         headers_json=dict(definition.headers), auth_json=dict(definition.auth),
-        config_json={"execution": policy})
+        config_json={"execution": policy}, input_schema=dict(definition.input_schema))
 
 
 def execute_http(inv, authorized, *, db, active_sop_id=None, active_node_id=None,
-                 timeout_seconds=None):
+                 timeout_seconds=None, guarded_write=False):
     """Both modes use the same transport; deferred mode adds the existing tracker."""
     from app.tools.tool_executor import ToolExecutor
     from staffdeck_harness.contracts.invocation import ModuleResult
@@ -52,7 +53,8 @@ def execute_http(inv, authorized, *, db, active_sop_id=None, active_node_id=None
     arguments.pop("tool_id", None)
     if definition.execution_policy.get("execution_mode") != "detached":
         result = ToolExecutor(db).execute_sync_http(tool, arguments,
-            timeout_seconds_override=timeout_seconds)
+            timeout_seconds_override=timeout_seconds,
+            **({"retry_before_send": True} if guarded_write else {}))
         return ModuleResult.ok(result.data) if result.success else ModuleResult.fail(result.error.code, result.error.message)
     if not authorized.digest:
         raise ModuleSdkError("异步工具缺少可校验的配置版本", code="ASYNC_CONTRACT_INCOMPLETE")
@@ -61,6 +63,7 @@ def execute_http(inv, authorized, *, db, active_sop_id=None, active_node_id=None
         "module_id": authorized.module_id, "module_version": authorized.module_version,
         "digest": authorized.digest, "operation": inv.operation,
         "sop_id": active_sop_id, "node_id": active_node_id,
+        **({"guarded_write": True} if guarded_write else {}),
         "channel": inv.context.channel,
         "proxy_name": str((inv.metadata or {}).get('proxy_name') or inv.operation),
     }

@@ -59,8 +59,9 @@ verify_bundle_arch() {
 
 sign_code() {
   local target="$1"
+  shift
   if [ -n "$MAC_SIGN_ID" ]; then
-    codesign --force --timestamp --options runtime --sign "$MAC_SIGN_ID" "$target"
+    codesign --force --timestamp --options runtime --sign "$MAC_SIGN_ID" "$@" "$target"
   else
     codesign --force --timestamp=none --sign - "$target" 2>/dev/null || true
   fi
@@ -68,6 +69,10 @@ sign_code() {
 
 sign_app_bundle() {
   local app="$1"
+  local node_entitlements="$REPO/packaging/macos-node.entitlements"
+  if [ "$ARCH" = "x86_64" ]; then
+    node_entitlements="$REPO/packaging/macos-intel-node.entitlements"
+  fi
   xattr -cr "$app" 2>/dev/null || true
   if [ -n "$MAC_SIGN_ID" ]; then
     echo "使用 Developer ID 签名"
@@ -75,15 +80,31 @@ sign_app_bundle() {
       if ! file -b "$item" | grep -q "Mach-O"; then
         continue
       fi
-      sign_code "$item"
+      case "$item" in
+        "$app/Contents/MacOS/staffdeck")
+          sign_code "$item" --entitlements "$REPO/packaging/macos-app.entitlements"
+          ;;
+        "$app/Contents/Resources/sandbox/bin/node")
+          sign_code "$item" --entitlements "$node_entitlements"
+          ;;
+        "$app/Contents/Resources/computer-use/node")
+          sign_code "$item" --entitlements "$node_entitlements"
+          ;;
+        "$app/Contents/Resources/computer-use/"*".app/Contents/"*)
+          # The staged helper bundle is already signed and verified.
+          ;;
+        *) sign_code "$item" ;;
+      esac
     done < <(python3 packaging/macho_candidates.py "$app")
+    # Bundle signing also signs the main executable.
+    sign_code "$app" --entitlements "$REPO/packaging/macos-app.entitlements"
   else
     echo "未配置 MAC_SIGN_ID，使用 ad-hoc 签名"
     find "$app/Contents/Frameworks" -type f -name "*.dylib" 2>/dev/null \
       -exec codesign --force --timestamp=none --sign - {} \; 2>/dev/null || true
     codesign --force --timestamp=none --sign - "$app/Contents/MacOS/staffdeck" 2>/dev/null || true
+    sign_code "$app"
   fi
-  sign_code "$app"
 }
 
 echo "==> [1/5] 构建前端"
@@ -159,6 +180,9 @@ python3 packaging/fetch_sandbox_runtime.py packaging/sandbox_runtime
 cp -R packaging/sandbox_runtime "$APP/Contents/Resources/sandbox"
 python3 packaging/smoke_sandbox_bundle.py "$APP/Contents/Resources/sandbox"
 
+echo "==> [4c/5] 附带 Computer Use 运行时"
+backend/.venv/bin/python packaging/stage_computer_use.py "$APP/Contents/Resources/computer-use" --arch "$ARCH"
+
 echo "==> [5/5] 签名 + 打 dmg"
 verify_bundle_arch "$APP"
 sign_app_bundle "$APP"
@@ -168,6 +192,15 @@ if codesign --verify --deep --strict "$APP" 2>/dev/null; then
 else
   echo "警告：密封校验未过，双击可能无法打开"
 fi
+# A simple Node startup can pass before V8 allocates compiled-code pages.
+for node_runtime in sandbox/bin/node computer-use/node; do
+  "$APP/Contents/Resources/$node_runtime" -e '
+  function increment(value) { return value + 1 }
+  for (let i = 0; i < 100000; i++) {
+    if (increment(i) !== i + 1) process.exit(1)
+  }
+'
+done
 backend/.venv/bin/python packaging/smoke_sandbox_runtime.py "$APP/Contents/Resources/sandbox"
 
 # 在当前 runner 的原生架构上真正启动 PyInstaller App。Intel CI 会在这里
@@ -182,9 +215,9 @@ rm -f "packaging/out/rw."*"StaffDeck-macos-${ARCH}.dmg" 2>/dev/null || true
 rm -rf "$DMG_ROOT"
 mkdir -p "$DMG_ROOT"
 ditto "$APP" "$DMG_ROOT/StaffDeck.app"
-python3 packaging/make_dmg_background.py "$DMG_BACKGROUND"
 
-if command -v create-dmg >/dev/null 2>&1; then
+if [ "${GITHUB_ACTIONS:-}" != "true" ] && command -v create-dmg >/dev/null 2>&1; then
+  python3 packaging/make_dmg_background.py "$DMG_BACKGROUND"
   LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8 create-dmg --volname "StaffDeck" \
     --window-pos 120 100 --window-size 840 360 \
     --background "$DMG_BACKGROUND" \

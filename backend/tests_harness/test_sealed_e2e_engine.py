@@ -544,6 +544,49 @@ def test_web_sse_checks_reply_after_frame_before_turn_completion(db, fake_model,
         assert "7" in public
 
 
+def test_web_stream_projects_computer_approval_without_recording_it(db, fake_model, monkeypatch):
+    import asyncio
+    from app.api import chat
+    from app.db.models import AgentEvent
+
+    _, base = fake_model
+    agent, user = _seed(db, base)
+    tenant_id, user_id = user.tenant_id, user.id
+    turn_id = "web-computer-approval"
+    approval = {"id": "approval-id", "message": "允许临时测试窗口？"}
+    pending = approval
+
+    def lookup(turn):
+        assert (turn.tenant_id, turn.user_id, turn.client_turn_id) == (tenant_id, user_id, turn_id)
+        return pending
+
+    monkeypatch.setattr(chat, "pending_approval", lookup)
+    monkeypatch.setattr(chat, "is_local_request", lambda _: True)
+    monkeypatch.setattr(chat, "_schedule_session_title_summary", lambda *a, **k: None)
+    response = chat.chat_stream(ChatTurnRequest(
+        tenant_id=tenant_id, agent_id=agent.id, user_id="ignored-input",
+        message="退货期限是几天？", channel="web", client_turn_id=turn_id, use_computer=True,
+    ), current_user=user, db=db)
+
+    async def approvals_from_stream():
+        nonlocal pending
+        updates = []
+        async for block in response.body_iterator:
+            if block.startswith("event: computer_use_approval\n"):
+                data = json.loads(block.splitlines()[1].removeprefix("data: "))
+                updates.append(data)
+                pending = None
+        return updates
+
+    assert asyncio.run(approvals_from_stream()) == [
+        {"client_turn_id": turn_id, "approval": approval},
+        {"client_turn_id": turn_id, "approval": None},
+    ]
+    assert not db.exec(
+        select(AgentEvent).where(AgentEvent.event_type == "computer_use_approval")
+    ).all()
+
+
 def test_real_engine_interrupts_unavailable_capability_loop_and_keeps_checkpoint(db, fake_model):
     from app.db.models import HarnessAgentLoopRecord
 
@@ -696,7 +739,10 @@ class ContinuityModel:
         return [_chunk("sop", {"role": "assistant", "tool_calls": [{"index": 0, "id": f"control-{len(self.requests)}", "type": "function", "function": {"name": "mcp__staffdeck__submit_step_result", "arguments": args}}]}), _chunk("sop", {}, "tool_calls")]
 
 
-@pytest.mark.parametrize('submission_mode', ['valid', 'repair', 'pause_then_repair', 'exhaust', 'supervised_exhaust', 'repair_exhausted', 'resume_repair', 'resume_legacy'])
+@pytest.mark.parametrize('submission_mode', [
+    'valid', 'late_repeat', 'repair', 'pause_then_repair', 'exhaust',
+    'supervised_exhaust', 'repair_exhausted', 'resume_repair', 'resume_legacy',
+])
 def test_sop_tool_receipt_survives_next_node_serialization(db, fake_model, monkeypatch, submission_mode):
     from app.db.models import Skill, Tool
     from app.tools import ToolExecutor
@@ -723,6 +769,7 @@ def test_sop_tool_receipt_survives_next_node_serialization(db, fake_model, monke
     resumed=[]
     supervised=[]
     tool_receipts=[]
+    late_notices = []
     def execute(self, tenant, call, **kwargs):
         calls.append(tenant.name)
         return ToolResult(tool_name=tenant.name,success=True,data={"marker":"real-receipt"})
@@ -751,6 +798,15 @@ def test_sop_tool_receipt_survives_next_node_serialization(db, fake_model, monke
         def call(name,args,identifier):
             return [_chunk(identifier,{"tool_calls":[{"index":0,"id":identifier,"type":"function",
                 "function":{"name":name,"arguments":json.dumps(args)}}]}),_chunk(identifier,{},"tool_calls")]
+        last_call = messages[-1].get("tool_call_id") if messages else None
+        if submission_mode == "late_repeat" and last_call == "submit-next":
+            return call(
+                "mcp__staffdeck__tool_invoke", {"tool_id": tool.id, "arguments": {}},
+                "repeat-after-completion",
+            )
+        if last_call == "repeat-after-completion":
+            late_notices.append(str(messages[-1].get("content") or ""))
+            return [_chunk("done", {"content": "tool done"}), _chunk("done", {}, "stop")]
         if messages and messages[-1].get("role")=="tool" and str(messages[-1].get("tool_call_id","")).startswith("submit"):
             return [_chunk("done",{"content":"RECEIPT-END-OK" if final_node else "tool done"}),_chunk("done",{},"stop")]
         if final_node:
@@ -804,6 +860,10 @@ def test_sop_tool_receipt_survives_next_node_serialization(db, fake_model, monke
         assert len(repair_requests)==1
     if submission_mode=='exhaust':
         assert len(bad_submissions)>=3
+    if submission_mode == "late_repeat":
+        assert len(late_notices) == 1
+        assert "finish_step" in late_notices[0]
+        assert "real-receipt" not in late_notices[0]
     assert response.runtime_error_code is None,(response.reply,script_trace[-4:])
     assert calls==[tool.name] and final_phases
     assert "RECEIPT-END-OK" in response.reply and response.session_state.active_skill_id is None
@@ -1024,3 +1084,82 @@ def test_real_engine_budget_exit_preserves_completed_tool_results(db, fake_model
     assert result.status == "action_budget" and result.action_count == 1
     assert result.loop_checkpoint["transcript"] and result.loop_checkpoint["capability_results"]
     assert result.loop_checkpoint["capability_results"][0]["success"]
+
+
+def test_guarded_sop_stops_after_ambiguous_write_without_trying_a_second_tool(db, fake_model, monkeypatch):
+    from app.db.models import ChatSession, HarnessTaskFrameRecord, HumanHandoffRequest, Skill, Tool
+    from app.session.session_schema import PlannedTaskFrame, TurnPlan
+    from app.tools.tool_schema import ToolError, ToolResult
+    from staffdeck_harness.runtime.model_phases import EngineTurnPlanner
+
+    model, base = fake_model
+    agent, user = _seed(db, base)
+    tools = [
+        Tool(id=identifier, tenant_id=user.tenant_id, name=identifier, method="POST",
+             url="http://stop-fixture.invalid", tool_type="http", enabled=True)
+        for identifier in ("guarded-submit", "alternate-submit")
+    ]
+    sop = Skill(
+        id="guarded-sop", tenant_id=user.tenant_id, skill_id="guarded-flow",
+        name="Guarded workflow", status="published",
+        content_json={
+            "interruption_policy": {"write_tool_failure": "handoff"},
+            "start_node_id": "submit", "terminal_node_ids": ["submit"], "edges": [],
+            "nodes": [{
+                "node_id": "submit", "name": "Submit",
+                "capability_refs": {"tool_ids": [tool.id for tool in tools]},
+            }],
+        },
+    )
+    db.add_all([sop, *tools])
+    db.commit()
+    ensure_private_resource_binding(db, user.tenant_id, agent.id, "skill", sop.id)
+    for tool in tools:
+        ensure_private_resource_binding(db, user.tenant_id, agent.id, "tool", tool.id)
+    db.commit()
+
+    sends = []
+
+    def execute(self, row, arguments, **kwargs):
+        sends.append(row.id)
+        return ToolResult(tool_name=row.name, success=False,
+                          error=ToolError(code="TIMEOUT", message="submission may have been received"))
+
+    def plan(self, message, session, *args, **kwargs):
+        return TurnPlan(decision="start_new_task", task_frames=[PlannedTaskFrame(
+            task_id="guarded-frame", kind="sop", decision="start_new_task",
+            target_skill_id=sop.skill_id, target_step_id="submit",
+        )])
+
+    monkeypatch.setattr("app.tools.tool_executor.ToolExecutor.execute_sync_http", execute)
+    monkeypatch.setattr(EngineTurnPlanner, "plan", plan)
+
+    def reply(body):
+        model.requests.append(body)
+        results = {
+            message.get("tool_call_id")
+            for message in body.get("messages", []) if message.get("role") == "tool"
+        }
+        if "alternate-call" in results:
+            return [_chunk("end", {"content": "等待核对"}), _chunk("end", {}, "stop")]
+        attempted = "original-call" in results
+        call = {"index": 0, "id": "alternate-call" if attempted else "original-call",
+                "type": "function", "function": {
+                    "name": "mcp__staffdeck__tool_invoke",
+                    "arguments": json.dumps({"tool_id": tools[int(attempted)].id, "arguments": {}}),
+                }}
+        return [_chunk("submit", {"tool_calls": [call]}), _chunk("submit", {}, "tool_calls")]
+
+    model.reply = reply
+    response = AgentLoop(db).handle_turn(ChatTurnRequest(
+        tenant_id=user.tenant_id, agent_id=agent.id, user_id=user.id,
+        message="提交审批", client_turn_id="guarded-turn",
+    ))
+    assert response.runtime_error_code is None, response.reply
+    assert sends == ["guarded-submit"]
+    handoff = db.exec(select(HumanHandoffRequest)).one()
+    assert handoff.assignee_user_id == user.id
+    assert db.get(ChatSession, response.session_id).status == "handoff"
+    assert db.exec(select(HarnessTaskFrameRecord)).one().status == "handoff"
+    assert db.exec(select(HarnessInvocationRecord)).one().status == "outcome_unknown"
+    assert "可能已执行" in response.reply

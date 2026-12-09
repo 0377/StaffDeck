@@ -85,6 +85,7 @@ from app.session.session_schema import (
     TurnPlan,
 )
 from app.skills.nesting import discoverable_sops, expand_visible_sops
+from staffdeck_harness.public_output import assistant_output, execution_failure
 
 
 def _turn_skill_projection(
@@ -796,6 +797,10 @@ class TurnCoordinator:
                     step_result,
                 )
             )
+            from app.core.execution_failure import HANDOFF_CODE, NOT_SENT_CODE
+
+            if (combined.error or {}).get("code") in {HANDOFF_CODE, NOT_SENT_CODE}:
+                break
             if row.status == "completed":
                 released = self.store.ready_dependency_frames(
                     session,
@@ -853,7 +858,13 @@ class TurnCoordinator:
         if is_handoff:
             # Handoff is now queued for a human; do not let the execution model
             # describe the missing native channel as if the request failed.
-            reply = "已为你提交人工处理请求，请稍候，工作人员会尽快回复。"
+            from app.core.execution_failure import HANDOFF_CODE
+
+            guarded_handoff = next(
+                (r for r in execution_results if (r.error or {}).get("code") == HANDOFF_CODE), None,
+            )
+            reply = (guarded_handoff.reply_fragment if guarded_handoff else
+                     "已为你提交人工处理请求，请稍候，工作人员会尽快回复。")
         elif reply is None and (reply_results or not permission_denials):
             denied_frame_ids = {r.task_frame_id for r in permission_denials}
             response_args = (
@@ -893,10 +904,15 @@ class TurnCoordinator:
             and r.error.get("code") and not is_permission_denial(r.error)), None)
         runtime_error_code = str(execution_error["code"]) if execution_error else None
         if execution_error:
-            if len(execution_results) == 1:
+            failure = execution_failure(runtime_error_code, execution_error.get("message"))
+            if failure:
+                runtime_error_code, message = failure
+                reply = message if len(execution_results) == 1 else f"{reply}\n\n本次执行未完成。{message}".strip()
+            elif len(execution_results) == 1:
                 reply = UNCONFIRMED_REPLY
             elif UNCONFIRMED_REPLY not in reply:
                 reply = f"{reply}\n\n{UNCONFIRMED_REPLY}".strip()
+        reply = assistant_output(reply, runtime_error_code)
         if self.services.stream_sink is not None:
             from app.core.reply_stream import reconcile_reply
 
@@ -1191,6 +1207,13 @@ class TurnCoordinator:
                 result.next_step_id = None
                 result.slot_updates = {}
                 result.structured_result = None
+            from app.core.execution_failure import HANDOFF_CODE, NOT_SENT_CODE
+
+            if (result.error or {}).get("code") in {HANDOFF_CODE, NOT_SENT_CODE}:
+                loop_checkpoint = dict(result.loop_checkpoint or {})
+                results.append(result)
+                last_step_result = _step_result(result)
+                break
             if request.channel == "human_handoff_resume" and result.status == "handoff":
                 # The human reply is already the handoff completion signal. Do not
                 # re-enter the same terminal handoff node during the resume turn.
@@ -1458,7 +1481,7 @@ class TurnCoordinator:
                         "task_frame_id": row.task_id,
                         "status": "failed",
                         "error": {"code": code, "message": message},
-                        "task_summary": "Harness 执行中断，TaskFrame 已重新排队。",
+                        "task_summary": "执行中断，任务已重新排队。",
                     },
                 )
                 self.store.finish_agent_loop_for_frame(

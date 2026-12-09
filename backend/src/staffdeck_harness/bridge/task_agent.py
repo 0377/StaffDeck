@@ -54,11 +54,18 @@ from staffdeck_harness.bridge.capability_mcp import ActivationRegistry, Capabili
 from staffdeck_harness.bridge.worker import HarnessV3Process, HarnessV3WorkerConfig
 from staffdeck_harness.capabilities.host import ActivationSlot, CapabilityHost, LifecycleFence
 from staffdeck_harness.composition.compiler import CompositionSnapshot
+from staffdeck_harness.contracts.errors import EngineUnavailable
 from staffdeck_harness.contracts.hooks import HookContext, HookDecision
 from staffdeck_harness.contracts.invocation import InvocationContext, ModuleInvocation, ModuleResult
 from staffdeck_harness.contracts.json_values import json_safe
 from staffdeck_harness.contracts.security import SecurityContext
 from staffdeck_harness.interactions.pipeline_host import InteractionPipelineHost, PipelineState
+from staffdeck_harness.public_output import (
+    EXECUTION_FAILED,
+    EXECUTION_FAILURE,
+    EXECUTION_START_FAILED,
+    START_FAILURE,
+)
 from staffdeck_harness.security.profile import Guard
 
 logger = logging.getLogger(__name__)
@@ -89,6 +96,7 @@ class HarnessV3TurnContext:
     # Validated vision payloads (data URLs) for this turn, threaded from the legacy _run_frame path.
     image_payloads: list[Any] = field(default_factory=list)
     client_turn_id: str | None = None
+    computer_use: Any = None
     # The engine assigns run_id after start_run(), i.e. after this context is built.
     run_id_provider: Callable[[], str] | None = None
     run_attempt_provider: Callable[[], int] | None = None
@@ -224,7 +232,43 @@ def _model_thinking(model_config: ModelConfig) -> tuple[str, str]:
     return "", effort
 
 
-def _step_prompt(requirement: TaskRequirement, state: PipelineState, decision_contexts: list[dict[str, Any]], attachments_text: str, *, system_tools: set[str] | None = None) -> str:
+def _bound_resource_hint(requirement: TaskRequirement, bound_resources: list[dict],
+                         *, limit: int = 24) -> str:
+    """把本步骤可直接调用的业务资源 id 与必填参数写进上下文。
+
+    系统工具指南只给了 tool_invoke 的 schema 与 <describe 返回的 id> 占位符，模型必须先
+    多跑一次 capability_describe 才能拿到 id；实测它经常跳过这一步，转而猜 operation 名
+    （capability_invoke 报 UNSUPPORTED_CAPABILITY）或漏 tool_id（tool_invoke 报
+    INVALID_ARGUMENTS），连撞几次就触发能力熔断，整条 SOP 停在 GWAS 之后。
+    这里只列已绑定且通过授权的资源（describe 本身不扩权），并且只输出 id/名称/必填键，
+    不带工具长描述——那些中文说明动辄几百字，会白烧上下文。
+    """
+    tools = [r for r in (bound_resources or []) if isinstance(r, dict) and r.get("kind") == "tool"]
+    if not tools:
+        return ""
+    required = {str(x) for x in (requirement.required_capability_names or [])}
+    lines = ["# 本步骤可用业务资源",
+             "直接用 mcp__staffdeck__tool_invoke 调用，参数形如 "
+             '{"tool_id":"<下列 id>","arguments":{...}}；不要改用 capability_invoke 猜 operation。']
+    for r in tools[:limit]:
+        schema = r.get("input_schema") if isinstance(r.get("input_schema"), dict) else {}
+        need = [str(k) for k in (schema.get("required") or [])]
+        props = [str(k) for k in list((schema.get("properties") or {}).keys())[:8] if str(k) not in need]
+        rid = str(r.get("id") or "")
+        mark = "【本步骤必需，未真实成功前不可提交 completed】" if (
+            rid in required or str(r.get("name") or "") in required) else ""
+        line = f"- tool_id={rid} | name={r.get('name') or ''}{mark}"
+        if need:
+            line += f" | 必填={need}"
+        if props:
+            line += f" | 可选={props}"
+        lines.append(line)
+    if len(tools) > limit:
+        lines.append(f"-（其余 {len(tools) - limit} 个资源用 capability_describe 查看）")
+    return "\n".join(lines)
+
+
+def _step_prompt(requirement: TaskRequirement, state: PipelineState, decision_contexts: list[dict[str, Any]], attachments_text: str, *, system_tools: set[str] | None = None, bound_resources: list[dict] | None = None) -> str:
     from app.core.business_reply import BUSINESS_REPLY_INSTRUCTIONS
     from staffdeck_harness.bridge.tool_guide import system_tool_guide
 
@@ -260,8 +304,14 @@ def _step_prompt(requirement: TaskRequirement, state: PipelineState, decision_co
             summary[key] = {k: d.get(k) for k in ("filename", "kind", "content_type", "size", "workspace_relative_path", "sandbox_path", "preview", "note") if d.get(k) not in (None, "")}
         if summary:
             parts.append("# 附件\n" + json.dumps(json_safe(summary, path="$.attachments"), ensure_ascii=False, indent=1, allow_nan=False))
-    if requirement.source_user_message:
+    if (
+        requirement.source_user_message
+        and requirement.source_user_message != requirement.current_user_message
+    ):
         parts.append("# 用户原话\n" + requirement.source_user_message)
+    hint = _bound_resource_hint(requirement, bound_resources or []) if requirement.kind == "sop" else ""
+    if hint:
+        parts.append(hint)
     parts.append(
         "# 执行规则\n"
         "- 只用 mcp__staffdeck__* 工具获取信息或执行动作；不要臆造工具结果。\n"
@@ -445,6 +495,7 @@ class HarnessV3TaskAgent:
         host.evidence = list(context.evidence)
         restored_results = len(host.results)
         execution_host = ExecutionHost(host, requirement, max_actions=max_actions)
+        execution_host.computer_use = t.computer_use if requirement.kind != "sop" else None
         self._execution_host = execution_host
         state = PipelineState(snapshot=t.snapshot, memory_context=list(t.memory_context), session_slots=dict(requirement.known_slots), active_sop_id=sop_id, active_node_id=step_id)
         if t.module_registry is not None:
@@ -572,8 +623,15 @@ class HarnessV3TaskAgent:
             pre = self.pipeline.run("pre_step", ctx1, state)
             if pre.kind == "deny":
                 return finish(self._failed(requirement, "PRE_STEP_DENIED", pre.reason or "pre-step denied", actions=0))
+            bound = []
+            if requirement.kind == "sop":
+                try:
+                    bound = list((execution_host.capabilities.describe("tool") or {}).get("items") or [])
+                except Exception:  # noqa: BLE001 - These descriptions are prompt guidance.
+                    pass
             prompt = _step_prompt(requirement, state, list(pre.contexts), t.attachments_text,
-                                  system_tools=execution_host.model_tool_names())
+                                  system_tools=execution_host.model_tool_names(),
+                                  bound_resources=bound)
             notice = _attachment_notice(list(image_payloads or []) or list(t.image_payloads))
             content_blocks = [{"type": "text", "text": prompt + ("\n\n" + notice if notice else "")}]
 
@@ -610,6 +668,17 @@ class HarnessV3TaskAgent:
                             (execution_host.argument_repair or {}).get('phase') == 'sop_result'):
                         raise
                     outcome = ([], '', 'submission_blocked')
+                from app.core.execution_failure import HANDOFF_CODE, NOT_SENT_CODE
+
+                blocked = execution_host.control_blocked or {}
+                if blocked.get("code") in {HANDOFF_CODE, NOT_SENT_CODE}:
+                    handoff_id = blocked.get("handoff_id")
+                    return finish(TaskExecutionResult(
+                        task_frame_id=requirement.task_frame_id,
+                        status="handoff" if handoff_id else "failed",
+                        reply_fragment=blocked["message"], error=blocked,
+                        artifacts=[{"type": "human_handoff", "handoff_id": handoff_id}] if handoff_id else [],
+                    ))
                 if (execution_host.control_blocked or
                         (execution_host.argument_repair or {}).get('phase') == 'sop_result'):
                     failure = repair_submission()
@@ -738,13 +807,16 @@ class HarnessV3TaskAgent:
             raise
         except Exception as exc:
             if cancelled():
-                raise HarnessExecutionCancelled("Harness v3 turn cancelled") from exc
-            logger.exception("Harness v3 task agent failed")
+                raise HarnessExecutionCancelled("StaffDeck 执行已取消") from None
             from app.core.response_generator import public_error_detail, runtime_storage_error_code
-            code = runtime_storage_error_code(exc) or "HARNESS_V3_ENGINE_ERROR"
-            detail = public_error_detail(exc)
-            trace("harness_v3_turn_failed", {"error": detail, "code": code})
-            return finish(self._failed(requirement, code, detail, actions=actions))
+
+            database_error = runtime_storage_error_code(exc)
+            startup = isinstance(exc, EngineUnavailable)
+            code = database_error or (EXECUTION_START_FAILED if startup else EXECUTION_FAILED)
+            message = public_error_detail(exc) if database_error else (START_FAILURE if startup else EXECUTION_FAILURE)
+            logger.error("StaffDeck 任务执行失败 (%s)", type(exc).__name__)
+            trace("harness_v3_turn_failed", {"code": code, "error": message})
+            return finish(self._failed(requirement, code, message, actions=actions))
         finally:
             slot.closed = True
             if pooled is not None:
@@ -829,7 +901,7 @@ class HarnessV3TaskAgent:
             merged = {**requirement.known_slots}
             missing = [f for f in requirement.required_slots if merged.get(f) in (None, "", [], {})]
             status = "awaiting_user" if missing else (requirement.default_result_status if finish_reason in (None, "completed", "end_turn", "stop") else "failed")
-            fin = {"status": status, "reply_fragment": final_text.strip(), "slot_updates": {}, "next_step_id": None, "task_summary": "Harness v3 turn ended without finish_task", "structured_result": None}
+            fin = {"status": status, "reply_fragment": final_text.strip(), "slot_updates": {}, "next_step_id": None, "task_summary": "执行已结束，未确认任务完成", "structured_result": None}
         reply = str(fin.get("reply_fragment") or "").strip() or final_text.strip()
         host = self._host
         results = list(host.results) if host is not None else []
@@ -944,4 +1016,11 @@ class HarnessV3TaskAgent:
 
     @staticmethod
     def _failed(requirement: TaskRequirement, code: str, message: str, *, actions: int) -> TaskExecutionResult:
-        return TaskExecutionResult(task_frame_id=requirement.task_frame_id, status="failed", reply_fragment=message, task_summary=f"Harness v3: {code}", action_count=max(1, actions), error={"code": code, "message": message})
+        return TaskExecutionResult(
+            task_frame_id=requirement.task_frame_id,
+            status="failed",
+            reply_fragment=message,
+            task_summary=message,
+            action_count=max(1, actions),
+            error={"code": code, "message": message},
+        )

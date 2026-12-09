@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://staffdeck.openbmb.cn/"><img src="https://img.shields.io/badge/Website-staffdeck.openbmb.cn-FF6B35?style=flat-square&logo=googlechrome&logoColor=white" alt="Official Website"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL_3.0-blue.svg?style=flat-square" alt="License"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License"/></a>
   <a href="https://github.com/OpenBMB/StaffDeck/stargazers"><img src="https://img.shields.io/github/stars/OpenBMB/StaffDeck?style=flat-square" alt="Stars"/></a>
   <br/>
   <a href="#-Community"><img src="https://img.shields.io/badge/Discord-Join_Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord"/></a>
@@ -320,6 +320,12 @@ Yes. The application calls an OpenAI-compatible model endpoint, so GPU requireme
 Marketplace resources are reusable templates. Regular users can copy or bind authorized resources to their own employees, while the original resources remain protected by creator and administrator permissions.
 </details>
 
+<details>
+<summary><strong>How do I upgrade an existing deployment to the latest release?</strong></summary>
+
+For desktop installations, download the latest installer and install it over the existing one; your data directory is preserved and schema changes are applied automatically on first launch. For source deployments, back up the data directory, `backend/skill_agent_loop.db` and `backend/.env`, update the checkout, then restart with `scripts/dev_up.sh` or, for a `staffdeck serve` setup, `python3 prepare.py` first. See the [Upgrade Guide](docs/upgrade-guide.md) for step-by-step instructions.
+</details>
+
 ## Roadmap
 
 - [ ] Group chat, multi-digital-employee communication, and task division
@@ -330,11 +336,7 @@ Roadmap priorities are driven by real deployment needs. Please open an [Issue](h
 
 # 💬 Community
 - For bugs and feature requests, please open a [GitHub Issues](https://github.com/OpenBMB/StaffDeck/issues)。
-- For business corporation, please contact:
-  ```
-  agentverse@modelbest.cn
-  ```
-  or fill out the [Feishu survey](https://modelbest.feishu.cn/share/base/form/shrcnLAF6EpCi8lXhTS3VYnWc4g)
+- We have temporarily paused business cooperation.
 - Join our community channels:
 
 <table width="100%">
@@ -395,7 +397,9 @@ When using StaffDeck in internal research or authorized public materials, cite:
 
 ## License
 
-This project is open source under the GNU Affero General Public License v3.0.
+This project is open source under the [Apache License 2.0](LICENSE).
+
+Bundled third-party components retain their respective licenses.
 
 ## Acknowledgments
 

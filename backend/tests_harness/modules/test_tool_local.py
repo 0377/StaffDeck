@@ -104,7 +104,7 @@ class _FakeExecutor:
 
     def execute(
         self, tenant_id, tool_call, active_skill_id=None, agent_id=None, session_id=None,
-        invocation_id=None, timeout_seconds_override=None, trusted_context=None,
+        invocation_id=None, timeout_seconds_override=None, trusted_context=None, user_id=None,
     ):
         _FakeExecutor.calls.append({"tenant_id": tenant_id, "name": tool_call.name, "arguments": dict(tool_call.arguments), "active_skill_id": active_skill_id, "agent_id": agent_id, "session_id": session_id, "invocation_id": invocation_id, "timeout": timeout_seconds_override})
         return _FakeExecutor.outcome or ToolResult(tool_name=tool_call.name, success=True, data={"echo": dict(tool_call.arguments)})
@@ -287,6 +287,30 @@ def test_provider_tool_local_mcp_tool_checks_tool_and_server(module, host, invoc
     res = invoke_provider(provider, h, invocation("mcp.invoke/v1", arguments={"tool_id": row.id, "q": 1}, binding_id=row.id, user_id="admin"))
     assert res.success is True, res.error
     assert h.guard.calls == [("mcp.invoke/v1", "tool", row.id), ("mcp.invoke/v1", "mcp_server", "srv1")]
+
+
+def test_parent_projection_retains_legacy_grant_without_falling_back_after_oauth_disconnect(db, monkeypatch):
+    from app.tools.kr_mcp_resources import server_ref_for_tool
+    from staffdeck_harness.composition import projection
+
+    server = MCPServer(id="legacy", tenant_id="t1", name="legacy", url="https://mcp.invalid/service")
+    db.add(server)
+    db.commit()
+    row = _tool(db, "legacy_tool", tool_type="mcp", mcp_server_id=server.id)
+    _bind(db, row.id)
+    agent = get_agent(db, "t1", "a1")
+    ref = projection.live_resource_ref(db, "t1", "tool", row, agent=agent)
+    auth = {"current": None}
+    monkeypatch.setattr("app.tools.mcp_oauth_store.load_credentials", lambda *_: auth["current"])
+
+    def parent():
+        return server_ref_for_tool(db, "t1", row, agent=agent, user_id="u1", tool_ref=ref)
+
+    assert parent().attributes["binding_status"] == "active"
+    auth["current"] = {"tokens": {"access_token": "test"}}
+    assert parent().attributes["binding_status"] == "active"
+    auth["current"] = {"disconnected": True}
+    assert parent().attributes["binding_status"] is None
 
 
 @pytest.mark.parametrize("trusted_rejection", [True, False])
