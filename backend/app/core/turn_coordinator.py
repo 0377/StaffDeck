@@ -404,6 +404,9 @@ class TurnCoordinator:
             request.message,
             metadata=self.services.user_message_metadata(request),
         )
+        # 将服务端入站来源绑定到确切消息，避免从会话最近一条消息猜测操作者。
+        from app.tools.kr_mcp_bridge import stamp_user_message
+        stamp_user_message(self.db, request, user_message)
         self.user_message_id = user_message.id
         self.current_source_turn_id = user_message.id
         self.turn_store.bind_user_message(

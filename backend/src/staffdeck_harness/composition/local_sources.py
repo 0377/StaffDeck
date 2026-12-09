@@ -179,17 +179,19 @@ class LocalResourceCatalog:
         if resource_type == "tool":
             config = row.config_json or {}
             idem = config.get("idempotency") or {}
+            replayable = idem.get("enabled") is not False
             related = ()
-            if row.tool_type == "mcp" and row.mcp_server_id:
-                server = self.db.get(MCPServer, row.mcp_server_id)
-                if server is None or server.tenant_id != context.tenant_id:
-                    raise ModuleSdkError("MCP 服务不可用", code="RESOURCE_UNAVAILABLE")
-                related = (live_resource_ref(self.db, context.tenant_id, "mcp_server", server, agent=agent),)
+            if row.tool_type == "mcp":
+                # 目录和执行器使用同一实时授权投影，撤销子工具绑定后不能继续调用。
+                from app.tools.kr_mcp_resources import is_fde_receipt_read, server_ref_for_tool
+                related = (server_ref_for_tool(self.db, context.tenant_id, row, agent=agent),)
+                # 收货写入前后的相同查询参数指向同一单据，但事实可能已变化。
+                replayable = replayable and not is_fde_receipt_read(self.db, row)
             return replace(descriptor, description=row.description or "",
                 input_schema=dict(row.input_schema or {}), digest=tool_snapshot_digest(self.db, row),
                 operation={"mcp": "mcp.invoke/v1", "a2a": "a2a.invoke/v1"}.get(row.tool_type, operation),
                 side_effecting=row.tool_type != "a2a" and str(row.method or "").upper() in {"POST", "PUT", "PATCH", "DELETE"},
-                replayable=idem.get("enabled") is not False,
+                replayable=replayable,
                 idempotency_key_fields=tuple(idem.get("key_fields") or ()),
                 metadata={"tool_type": row.tool_type, "source_tool_name": row.name,
                           "display_name": row.display_name}, related_resources=related)

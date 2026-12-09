@@ -28,6 +28,8 @@ from app.core.response_generator import (
     ResponseGenerator,
     format_runtime_failure_reply,
     model_failure_suggestion,
+    public_error_detail,
+    runtime_storage_error_code,
 )
 from app.core.skill_runtime import SkillRuntime
 from app.core.slash_commands import SlashCommandError
@@ -265,38 +267,46 @@ class AgentLoop:
             chat_session = chat_session or self._get_or_create_session(request)
             return self._finish_with_error(chat_session, exc.code, exc.message)
         except LLMError as exc:
-            runtime_error_code = "LLM_ERROR"
+            runtime_error_code = runtime_storage_error_code(exc) or "LLM_ERROR"
+            detail = public_error_detail(exc)
+            if runtime_error_code != "LLM_ERROR":
+                self.db.rollback()
             chat_session = engine.session
             user_message_id = engine.user_message_id
-            engine.mark_interrupted("LLM_ERROR", str(exc))
+            engine.mark_interrupted(runtime_error_code, detail)
             chat_session = chat_session or self._get_or_create_session(request)
             self.events.record(
                 request.tenant_id,
                 chat_session.id,
                 "error_occurred",
-                {"code": "LLM_ERROR", "message": str(exc)},
+                {"code": runtime_error_code, "message": detail},
             )
             self.db.commit()  # close() rolls back its caller transaction before releasing the lease
             reply = format_runtime_failure_reply(
-                "模型调用失败", exc, "LLM_ERROR", model_failure_suggestion(exc)
+                "模型调用失败", detail, runtime_error_code, model_failure_suggestion(exc)
             )
         except Exception as exc:  # noqa: BLE001 - report any runtime failure through the turn boundary
             storage_error = isinstance(exc, EngineStoragePermissionDenied)
-            runtime_error_code = exc.code if storage_error else "HARNESS_V3_ERROR"
+            database_error = runtime_storage_error_code(exc)
+            if database_error:
+                # SQLAlchemy 执行失败后必须先回滚，才能记录中断并结束会话。
+                self.db.rollback()
+            runtime_error_code = exc.code if storage_error else database_error or "HARNESS_V3_ERROR"
+            detail = public_error_detail(exc)
             chat_session = engine.session
             user_message_id = engine.user_message_id
-            engine.mark_interrupted(runtime_error_code, str(exc))
+            engine.mark_interrupted(runtime_error_code, detail)
             chat_session = chat_session or self._get_or_create_session(request)
             self.events.record(
                 request.tenant_id,
                 chat_session.id,
                 "error_occurred",
-                {"code": runtime_error_code, "message": str(exc)},
+                {"code": runtime_error_code, "message": detail},
             )
             self.db.commit()
             reply = format_runtime_failure_reply(
                 "引擎存储不可访问" if storage_error else "Harness v3 执行出错",
-                exc,
+                detail,
                 runtime_error_code,
                 "请管理员修复引擎目录权限后重试。" if storage_error else "请查看执行记录或服务日志定位具体原因。",
             )
@@ -1327,6 +1337,8 @@ class AgentLoop:
         )
         if not self.stream_delivery_succeeded:
             stage_channel_delivery(self.db, chat_session, assistant_message)
+        elif chat_session.channel == "wecom" and assistant_metadata.get("harness_artifacts"):
+            stage_channel_delivery(self.db, chat_session, assistant_message, text_delivered=True)
         event_payload: dict[str, Any] = {
             "message_id": assistant_message.id,
             "assistant_message_id": assistant_message.id,

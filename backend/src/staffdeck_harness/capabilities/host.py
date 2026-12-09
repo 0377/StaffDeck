@@ -426,7 +426,10 @@ class CapabilityHost:
         except Exception as exc:  # provider blew up: maybe sent
             # provider 可能在提交时失败。先恢复会话，再记录不确定回执；不释放写操作声明。
             self.db.rollback()
-            result = ModuleResult.fail("HARNESS_TOOL_ERROR", str(exc))
+            from app.core.response_generator import public_error_detail, runtime_storage_error_code
+            logger.exception("Capability execution failed operation=%s", inv.operation)
+            result = ModuleResult.fail(runtime_storage_error_code(exc) or "HARNESS_TOOL_ERROR",
+                                       public_error_detail(exc))
 
         # 4. ledger finish
         receipt = self._ledger.finish(entry, result, cache_result=False)

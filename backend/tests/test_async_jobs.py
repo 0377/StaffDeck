@@ -130,13 +130,9 @@ def test_start_async_jobs_replaces_queue_closed_by_prior_app_lifecycle(monkeypat
 
 def test_agent_loop_enqueues_memory_capture_without_running_it_inline(monkeypatch) -> None:
     captured = {}
-    data_services = object()
-    # 只验证入队；当前接口会传入装配服务及模型，不在此处创建真实运行数据服务。
-    monkeypatch.setattr("staffdeck_harness.runtime.services.runtime_services", lambda db: data_services)
 
-    def fake_enqueue_memory_capture(*args, **kwargs):  # noqa: ANN002, ANN003
+    def fake_enqueue_memory_capture(*args):  # noqa: ANN002
         captured["args"] = args
-        captured["kwargs"] = kwargs
         return SimpleNamespace(id="job_memory_1", name="memory.capture_turn")
 
     monkeypatch.setattr("app.core.agent_loop.enqueue_memory_capture", fake_enqueue_memory_capture)
@@ -162,9 +158,6 @@ def test_agent_loop_enqueues_memory_capture_without_running_it_inline(monkeypatc
     assert result == [{"job_id": "job_memory_1", "job_name": "memory.capture_turn"}]
     assert captured["args"][1] == "session_test"
     assert captured["args"][4] == "model_test"
-    assert captured["kwargs"]["data_services"] is data_services
-    assert captured["kwargs"]["model_config"].id == "model_test"
-    assert captured["kwargs"]["registry"] is None
     assert loop.events.records[0][2] == "async_job_enqueued"
     assert loop.db.commits == 1
 
@@ -189,7 +182,6 @@ class _FakeEvents:
 class _FakeDb:
     def __init__(self) -> None:
         self.commits = 0
-        self.info = {}
 
     def commit(self) -> None:
         self.commits += 1

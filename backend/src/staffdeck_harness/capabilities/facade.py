@@ -26,6 +26,7 @@ from sqlmodel import Session
 from app.capabilities.local_general_skill import package_from_row
 from app.core.capability_manifest import general_skill_snapshot_digest, tool_snapshot_digest
 from app.core.harness_capability_invoker import (
+    _is_user_facing_workspace_file,
     _materialize_general_skill_package,
     _sandbox_path,
     _skill_package_preview,
@@ -189,10 +190,11 @@ class ToolFacade:
         ref = projection.live_resource_ref(db, ctx.tenant_id, "tool", row, agent=self.d.agent_row)
         op = {"http": "tool.invoke/v1", "mcp": "mcp.invoke/v1", "a2a": "a2a.invoke/v1"}.get(row.tool_type, "tool.invoke/v1")
         self.d.guard.require(self.d.security_context, op, ref)
-        if row.tool_type == "mcp" and row.mcp_server_id:
-            server = db.get(MCPServer, row.mcp_server_id)
-            if server is not None:
-                self.d.guard.require(self.d.security_context, "mcp.invoke/v1", projection.live_resource_ref(db, ctx.tenant_id, "mcp_server", server, agent=self.d.agent_row))
+        if row.tool_type == "mcp":
+            # 连接使用关系来自本次已绑定子工具，不要求公开接口不存在的服务器绑定。
+            from app.tools.kr_mcp_resources import server_ref_for_tool
+            server_ref = server_ref_for_tool(db, ctx.tenant_id, row, agent=self.d.agent_row)
+            self.d.guard.require(self.d.security_context, "mcp.invoke/v1", server_ref)
         remaining = self.d.remaining_seconds() if self.d.remaining_seconds else None
         result = ToolExecutor(db).execute(
             ctx.tenant_id,
@@ -201,6 +203,8 @@ class ToolFacade:
             agent_id=None if not ctx.agent_id or ctx.agent_id.endswith(":overall") else ctx.agent_id,
             session_id=ctx.session_id,
             invocation_id=inv.invocation_id,
+            # 传递宿主生成的身份、运行和消息上下文，不从模型参数构造。
+            trusted_context=ctx,
             timeout_seconds_override=remaining,
         )
         payload = result.model_dump(mode="json")
@@ -281,7 +285,11 @@ class SandboxFacade:
 
     def discover_artifacts(self, task_frame_id: str) -> list[dict[str, Any]]:
         try:
-            discovered = publish_changed_harness_artifacts(self.workspace_root, task_frame_id, self._snapshot, operation="workspace_discovery")
+            # 复用原有产物边界，排除技能包、上传件和本轮临时目录。
+            discovered = publish_changed_harness_artifacts(
+                self.workspace_root, task_frame_id, self._snapshot,
+                operation="workspace_discovery", path_filter=_is_user_facing_workspace_file,
+            )
         except (HarnessArtifactAccessError, OSError):
             return []
         out: list[dict[str, Any]] = []

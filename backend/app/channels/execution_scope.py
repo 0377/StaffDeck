@@ -66,6 +66,9 @@ def require_scope(scope):
 
 
 def prepare_channel_execution(db, binding, event, chat_session, user, inbound):
+    # 可信来源不依赖访客身份模块；仅渠道处理器能准备本次消息的来源证明。
+    from app.tools.kr_mcp_bridge import prepare_ingress
+    prepare_ingress(db, binding, event, chat_session, user, inbound)
     from app.config import get_settings
     from staffdeck_harness.security.profile import get_profile
     from staffdeck_harness.runtime.session_binding import bind_session

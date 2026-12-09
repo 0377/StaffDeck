@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from app import paths
 from app.core.context_projection import (
     compact_citation_hints,
@@ -24,8 +26,26 @@ FALLBACK_REPLY = "抱歉，我暂时无法处理这个问题。您可以换个�
 MODEL_FAILURE_SUGGESTION = "请检查模型配置、API Key、网络或模型服务状态后重试。"
 TOOL_FAILURE_SUGGESTION = "请检查工具配置、调用参数或外部服务状态后重试。"
 
+_STORAGE_ERRORS = {
+    "RUNTIME_STORAGE_BUSY": "任务记录存储繁忙，暂时无法完成本轮处理",
+    "RUNTIME_STORAGE_ERROR": "任务记录暂时无法读写",
+}
+
+
+def runtime_storage_error_code(value: object) -> str | None:
+    """数据库异常可能已经被 SDK 包装成文本，公开响应只使用固定说明。"""
+    detail = str(value).lower()
+    if "database is locked" in detail or "database table is locked" in detail:
+        return "RUNTIME_STORAGE_BUSY"
+    if isinstance(value, SQLAlchemyError) or "[sql:" in detail or "[parameters:" in detail:
+        return "RUNTIME_STORAGE_ERROR"
+    return None
+
 
 def public_error_detail(value: object, fallback: str = "未知原因") -> str:
+    storage_code = runtime_storage_error_code(value)
+    if storage_code:
+        return _STORAGE_ERRORS[storage_code]
     detail = re.sub(r"\s+", " ", str(value or "")).strip()
     detail = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "sk-***", detail)
     detail = re.sub(r"\bpt-[A-Za-z0-9_-]{8,}\b", "pt-***", detail)
@@ -40,6 +60,10 @@ def format_runtime_failure_reply(
     code: str | None = None,
     suggestion: str | None = None,
 ) -> str:
+    storage_code = runtime_storage_error_code(detail) or (code if code in _STORAGE_ERRORS else None)
+    if storage_code:
+        title, detail, code = "运行暂未完成", _STORAGE_ERRORS[storage_code], storage_code
+        suggestion = "请先核对原请求结果，或联系管理员查看执行记录。"
     normalized_detail = public_error_detail(detail)
     normalized_code = public_error_detail(code, "").strip()
     code_part = f"（{normalized_code}）" if normalized_code else ""

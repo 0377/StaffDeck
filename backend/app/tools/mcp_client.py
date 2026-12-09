@@ -26,6 +26,13 @@ class MCPClientError(RuntimeError):
     pass
 
 
+class MCPToolResultError(MCPClientError):
+    # 工具协议拒绝的结构化业务码与传输错误分开保留。
+    def __init__(self, message, structured_content):
+        super().__init__(message)
+        self.structured_content = structured_content
+
+
 MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui"
 MCP_APP_MIME_TYPE = "text/html;profile=mcp-app"
 
@@ -909,7 +916,8 @@ def _tool_result_envelope(result: Any) -> dict[str, Any]:
             "is_error": False,
         }
     if result.get("isError"):
-        raise MCPClientError(_content_text(result.get("content")) or "MCP tool returned isError=true。")
+        raise MCPToolResultError(_content_text(result.get("content")) or "MCP tool returned isError=true。",
+                                 result.get("structuredContent"))
     content = result.get("content")
     structured_content = result.get("structuredContent")
     meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}

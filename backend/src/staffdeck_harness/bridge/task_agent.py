@@ -733,8 +733,11 @@ class HarnessV3TaskAgent:
             if cancelled():
                 raise HarnessExecutionCancelled("Harness v3 turn cancelled") from exc
             logger.exception("Harness v3 task agent failed")
-            trace("harness_v3_turn_failed", {"error": str(exc)})
-            return finish(self._failed(requirement, "HARNESS_V3_ENGINE_ERROR", str(exc), actions=actions))
+            from app.core.response_generator import public_error_detail, runtime_storage_error_code
+            code = runtime_storage_error_code(exc) or "HARNESS_V3_ENGINE_ERROR"
+            detail = public_error_detail(exc)
+            trace("harness_v3_turn_failed", {"error": detail, "code": code})
+            return finish(self._failed(requirement, code, detail, actions=actions))
         finally:
             slot.closed = True
             if pooled is not None:

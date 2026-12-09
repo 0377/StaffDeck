@@ -3,6 +3,9 @@ from __future__ import annotations
 from app.channels.storage import channel_session
 
 import asyncio
+from uuid import uuid4
+import hashlib
+import base64
 import json
 import logging
 import queue
@@ -10,7 +13,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -46,8 +49,10 @@ WECOM_MEDIA_HOSTS = {"ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com"}
 WECOM_STREAM_MIN_INTERVAL_SECONDS = 0.5
 WECOM_PROGRESS_FRAMES = ("📖", "📗", "📘", "📙", "📕")
 WECOM_PROCESSING_FRAMES = ("⏳", "⌛")
-# The mobile client truncates long stream cards more aggressively than desktop.
-WECOM_STREAM_MAX_BYTES = 1800
+# 企微单段流式正文预算由服务端环境配置，不能通过模型上下文 Token 预算修改。
+# 官方 SDK 的 content 上限为 20480 字节；未配置时保留存量 1800 字节预算。
+from app.tools.wecom_stream_pages import stream_max_bytes
+WECOM_STREAM_MAX_BYTES = stream_max_bytes()
 
 
 def validate_wecom_media_url(url: str) -> bool:
@@ -324,6 +329,8 @@ class WeComStreamReply:
         self._processing_key: str | None = None
         self._last_progress_sent = ""
         self._last_answer_sent = ""
+        # 已 ACK 的正文段按稳定 stream_id 更新，长回复不再触发整篇降级重发。
+        self._answer_pages_sent: dict[str, str] = {}
         self._skill_names = dict(skill_names or {})
         self._step_names = dict(step_names or {})
         self._tool_names = dict(tool_names or {})
@@ -518,16 +525,13 @@ class WeComStreamReply:
                 finished = self._finished
                 progress = self._render_progress_unlocked()
                 answer = self._answer.strip()
+            from app.tools.wecom_stream_pages import answer_operations
             operations: list[tuple[str, str, bool]] = []
-            if finished:
-                operations.append((self._stream_id, progress, True))
-                if answer:
-                    operations.append((self._answer_stream_id, answer, True))
-            else:
-                if progress != self._last_progress_sent:
-                    operations.append((self._stream_id, progress, False))
-                if answer and answer != self._last_answer_sent:
-                    operations.append((self._answer_stream_id, answer, False))
+            if finished or progress != self._last_progress_sent:
+                operations.append((self._stream_id, progress, finished))
+            # 维持配置的单段字节限制；同一段只更新自身，全部收到结束 ACK 才算成功。
+            operations.extend(answer_operations(self._answer_stream_id, answer,
+                self._answer_pages_sent, finished=finished, max_bytes=WECOM_STREAM_MAX_BYTES))
             for stream_id, content, stream_finished in operations:
                 if not content:
                     continue
@@ -557,6 +561,7 @@ class WeComStreamReply:
                         self._last_progress_sent = content
                     else:
                         self._last_answer_sent = content
+                        self._answer_pages_sent[stream_id] = content
                 except Exception:
                     logger.exception("企微流式回复失败 binding=%s", self._binding.id)
                     with self._condition:
@@ -878,16 +883,19 @@ class WeComStreamManager:
                 if connected:
                     statement = statement.where(ChannelBinding.status == "active")
                 statement = statement.where(ChannelBinding.connected != connected)
-                values: dict[str, Any] = {"connected": connected, "updated_at": utc_now()}
+                observed_at = utc_now()
+                values: dict[str, Any] = {"connected": connected, "updated_at": observed_at}
                 if connected:
-                    # 记录最近一次成功连接时间(断开超时告警的时间基准)
-                    values["last_connected_at"] = utc_now()
+                    values["last_connected_at"] = observed_at
                 result = db.exec(statement.values(**values))
                 if result.rowcount == 1:
+                    from app.channels.config_store import patch_binding_config
+
                     if connected:
-                        # 断开告警标记在重连成功时清除(允许下次再告警)
-                        from app.channels.config_store import patch_binding_config
-                        patch_binding_config(db, binding_id, remove_keys=("disconnect_alerted_at",))
+                        patch_binding_config(db, binding_id, remove_keys=("disconnect_alerted_at", "disconnected_since"))
+                    else:
+                        # 重启和真实断线都从首次观察到断开开始计时，不沿用上一次连通的时间。
+                        patch_binding_config(db, binding_id, set_values={"disconnected_since": observed_at.isoformat()})
                     db.commit()
                 else:
                     db.rollback()
@@ -904,13 +912,20 @@ class WeComStreamManager:
                 config = dict(binding.config_json or {})
                 if config.get("disconnect_alerted_at"):
                     return
-                # 时间基准:最近成功连接时间;从未连上过则以最近更新(保存凭证)时刻起算
-                baseline = binding.last_connected_at or binding.updated_at
-                if not baseline or utc_now() - baseline < timedelta(
+                # 兼容旧绑定和从未成功连接的绑定，使用最近一次保存或状态更新作为回退。
+                baseline = binding.updated_at or binding.last_connected_at
+                try:
+                    disconnected_since = datetime.fromisoformat(config.get("disconnected_since", ""))
+                    if disconnected_since.tzinfo is None:
+                        baseline = disconnected_since
+                except (TypeError, ValueError):
+                    pass
+                now = utc_now()
+                if not baseline or now - baseline < timedelta(
                     minutes=WECOM_DISCONNECT_ALERT_MINUTES
                 ):
                     return
-                config["disconnect_alerted_at"] = utc_now().isoformat()
+                config["disconnect_alerted_at"] = now.isoformat()
                 binding.config_json = config
                 binding.updated_at = utc_now()
                 db.add(binding)
@@ -1193,6 +1208,59 @@ class WeComAdapter(ManagedIngressLifecycle):
             body = {"msgtype": "markdown", "markdown": {"content": chunk}}
             future = asyncio.run_coroutine_threadsafe(client.send_message(chat_id, body), loop)
             future.result(timeout=SEND_TIMEOUT_SECONDS)
+
+    def send_file(self, binding: ChannelBinding, recipient: str, filename: str, data: bytes) -> None:
+        """用当前已认证长连接上传临时素材，再向原私聊发送企微文件卡片。"""
+        from app.channels import get_wecom_stream_manager
+        from app.channels.wecom_reimbursement import FileDeliveryRejected
+
+        stream = get_wecom_stream_manager().get_stream(binding.id)
+        if not stream:
+            raise RuntimeError("企微连接未就绪，文件将稍后重试")
+        ensure_channel_media_size(len(data))
+        client, loop = stream
+
+        async def upload():
+            # 当前 Python SDK 的通用 reply 支持自定义命令，沿用官方长连接素材协议。
+            async def request(command, body):
+                frame = {"headers": {"req_id": f"{command}_{uuid4().hex}"}}
+                return await client.reply(frame, body, command)
+
+            chunk_size = 512 * 1024
+            count = (len(data) + chunk_size - 1) // chunk_size
+            init = await request("aibot_upload_media_init", {
+                "type": "file", "filename": filename, "total_size": len(data), "total_chunks": count,
+                "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),
+            })
+            upload_id = (init.get("body") or {}).get("upload_id")
+            if not upload_id:
+                raise RuntimeError("企微文件上传未返回素材任务")
+            for index in range(count):
+                block = data[index * chunk_size:(index + 1) * chunk_size]
+                await request("aibot_upload_media_chunk", {
+                    "upload_id": upload_id, "chunk_index": index, "base64_data": base64.b64encode(block).decode("ascii"),
+                })
+            finish = await request("aibot_upload_media_finish", {"upload_id": upload_id})
+            media_id = (finish.get("body") or {}).get("media_id")
+            if not media_id:
+                raise RuntimeError("企微文件上传未生成素材")
+            try:
+                await client.send_message(recipient, {"msgtype": "file", "file": {"media_id": media_id}})
+            except Exception:
+                # 发送请求可能已到达企微，未知回执不自动重发文件卡片。
+                raise FileDeliveryRejected("企微文件发送结果未确认，请查看当前会话") from None
+
+        future = asyncio.run_coroutine_threadsafe(upload(), loop)
+        try:
+            future.result(timeout=90)
+        except TimeoutError:
+            future.cancel()
+            raise FileDeliveryRejected("企微文件发送超时，请查看当前会话") from None
+        except FileDeliveryRejected:
+            raise
+        except Exception:
+            # 素材上传失败可安全重试，回执细节可能含内部身份或素材标识。
+            raise RuntimeError("企微临时素材上传失败") from None
 
     def create_stream_reply(
         self,
