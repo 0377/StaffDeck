@@ -1666,7 +1666,9 @@ def _process_inbound(
             if binding.channel == "wecom" and not inbound.is_group and team is None:
                 from app.channels.wecom_reimbursement import collect_batch
 
-                attachments, context_injection = collect_batch(db, chat_session, user_message, attachments)
+                attachments, context_injection = collect_batch(
+                    db, chat_session, user_message, attachments, inbound_event=event,
+                )
             if team is not None:
                 # 注入团队上下文(花名册/未闭环任务/黑板/派任务格式),与主聊天端 TL 会话同语义
                 from app.teams.wakeup import build_tl_chat_context
