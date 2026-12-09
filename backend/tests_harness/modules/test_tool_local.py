@@ -102,7 +102,10 @@ class _FakeExecutor:
     def __init__(self, db):
         self.db = db
 
-    def execute(self, tenant_id, tool_call, active_skill_id=None, agent_id=None, session_id=None, invocation_id=None, timeout_seconds_override=None):
+    def execute(
+        self, tenant_id, tool_call, active_skill_id=None, agent_id=None, session_id=None,
+        invocation_id=None, timeout_seconds_override=None, trusted_context=None,
+    ):
         _FakeExecutor.calls.append({"tenant_id": tenant_id, "name": tool_call.name, "arguments": dict(tool_call.arguments), "active_skill_id": active_skill_id, "agent_id": agent_id, "session_id": session_id, "invocation_id": invocation_id, "timeout": timeout_seconds_override})
         return _FakeExecutor.outcome or ToolResult(tool_name=tool_call.name, success=True, data={"echo": dict(tool_call.arguments)})
 
@@ -284,6 +287,44 @@ def test_provider_tool_local_mcp_tool_checks_tool_and_server(module, host, invoc
     res = invoke_provider(provider, h, invocation("mcp.invoke/v1", arguments={"tool_id": row.id, "q": 1}, binding_id=row.id, user_id="admin"))
     assert res.success is True, res.error
     assert h.guard.calls == [("mcp.invoke/v1", "tool", row.id), ("mcp.invoke/v1", "mcp_server", "srv1")]
+
+
+@pytest.mark.parametrize("trusted_rejection", [True, False])
+def test_mcp_rejection_preserves_known_outcome_in_ledger(
+    host, invocation, db, fake_executor, trusted_rejection,
+):
+    """Only a confirmed business refusal releases the claim on a write."""
+    from dataclasses import replace
+
+    from app.tools.tool_schema import ToolError
+    from staffdeck_harness.capabilities.ledger import InvocationLedger
+
+    db.add(MCPServer(
+        id="fde", tenant_id="t1", name="fde", transport="streamable_http",
+        url="https://mcp.invalid/mcp/fde",
+    ))
+    db.commit()
+    row = _tool(db, "product_update", tool_type="mcp", mcp_server_id="fde")
+    _bind(db, row.id)
+    fake_executor.outcome = ToolResult(
+        tool_name=row.name, success=False,
+        error=ToolError(code="KR_MCP_VERSION_CONFLICT", message="Version conflict"),
+        mcp_metadata={"kr_mcp_no_write": trusted_rejection, "provider_metadata": "private"},
+    )
+    h = host({"tool": {row.id}}, principal_id="admin", tenant_role="admin")
+    call = replace(invocation(
+        "mcp.invoke/v1", arguments={"tool_id": row.id}, binding_id=row.id, user_id="admin",
+    ), side_effecting=True)
+    ledger = InvocationLedger(db)
+    entry = ledger.start(call)
+
+    result = ToolFacade(h._deps()).invoke(call)
+    receipt = ledger.finish(entry, result)
+
+    assert result.extensions.get("kr_mcp_no_write", False) is trusted_rejection
+    assert "provider_metadata" not in result.extensions
+    assert "mcp_metadata" not in result.extensions["raw"]
+    assert receipt.status == ("failed" if trusted_rejection else "outcome_unknown")
 
 
 def test_provider_tool_local_a2a_tool_uses_a2a_action(module, host, invocation, db, fake_executor):

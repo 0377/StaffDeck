@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
-from app.db.models import AgentProfile, ModelConfig, Tenant, Tool, User, utc_now
+from app.db.models import AgentProfile, MCPServer, ModelConfig, Tenant, Tool, User, utc_now
 from app.security.auth import hash_password
 from app.security.encryption import encrypt_secret
 from staffdeck_harness.capabilities.host import ActivationSlot, CapabilityHost, LifecycleFence
@@ -320,12 +320,19 @@ def test_purchase_draft_confirmation_blocks_other_writes_even_with_permission(db
             self.calls.append(inv.binding_id)
             return ModuleResult.ok({"saved": inv.binding_id == "draft"})
 
+    db.add(MCPServer(
+        id="fde", tenant_id="t1", name="fde", transport="streamable_http",
+        url="https://mcp.invalid/mcp/fde",
+    ))
+    db.flush()
     tools = {}
     for key, name in {"draft": "submission_prepare", "submit": "submission_submit",
                       "order": "purchase_order_create", "read": "submission_get"}.items():
         tool = _tool(db, key)
         tool.name = f"fde_mcp.{name}"
         tool.tool_type = "mcp"
+        tool.mcp_server_id = "fde"
+        tool.config_json = {"tool": name}
         db.add(tool)
         db.commit()
         ensure_private_resource_binding(db, "t1", "a1", "tool", key)

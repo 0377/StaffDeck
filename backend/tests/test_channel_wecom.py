@@ -1594,17 +1594,17 @@ def test_wecom_endpoint_restart_flow_via_spy_manager(monkeypatch) -> None:
     observed_sessions: list[Session] = []
 
     class SpyManager:
-        def stop_binding(self, bid):
+        def pause_binding(self, bid):
             assert observed_sessions
             assert observed_sessions[-1].in_transaction() is False
-            calls.append(f"stop:{bid}")
+            calls.append(f"pause:{bid}")
 
         def wait_binding_stopped(self, bid, timeout_seconds=5.0):
             calls.append(f"wait:{bid}")
             return True
 
-        def ensure_binding(self, bid):
-            calls.append(f"ensure:{bid}")
+        def resume_binding(self, bid, *, start=True):
+            calls.append(f"resume:{bid}:{start}")
 
     monkeypatch.setattr(app.channels, "get_wecom_stream_manager", lambda: SpyManager())
     monkeypatch.setattr(channels_api, "channel_services_enabled", lambda: True)
@@ -1621,8 +1621,8 @@ def test_wecom_endpoint_restart_flow_via_spy_manager(monkeypatch) -> None:
         headers=_auth(users["owner"]),
     )
     assert response.status_code == 200
-    # stop → wait → start 顺序
-    assert calls == [f"stop:{binding_id}", f"wait:{binding_id}", f"ensure:{binding_id}"]
+    # 保存凭证前暂停并等旧连接退出，提交后才启动新连接。
+    assert calls == [f"pause:{binding_id}", f"wait:{binding_id}", f"resume:{binding_id}:True"]
 
 
 def test_wecom_credentials_rejects_bot_change_without_stopping_ingress(monkeypatch) -> None:

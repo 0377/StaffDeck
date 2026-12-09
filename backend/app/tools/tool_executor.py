@@ -62,6 +62,7 @@ class ToolExecutor:
         resume_step_id: str | None = None,
         timeout_seconds_override: float | None = None,
         user_id: str | None = None,
+        trusted_context: Any = None,
     ) -> ToolResult:
         with self.db.no_autoflush:
             tool = self.db.exec(
@@ -77,6 +78,8 @@ class ToolExecutor:
             return self._execute_mcp_tool(
                 tool,
                 tool_call.arguments,
+                trusted_context=trusted_context,
+                invocation_id=invocation_id,
                 agent_id=agent_id,
                 session_id=session_id,
                 active_skill_id=active_skill_id,
@@ -373,17 +376,26 @@ class ToolExecutor:
         tool: Tool,
         arguments: dict[str, Any],
         *,
+        trusted_context: Any = None,
+        invocation_id: str | None = None,
         agent_id: str | None = None,
         session_id: str | None = None,
         active_skill_id: str | None = None,
         timeout_seconds_override: float | None = None,
     ) -> ToolResult:
+        from app.tools.kr_mcp_bridge import (BridgeError, confirmed_write_rejection, delegated_config,
+                                            is_fde_connection, public_mcp_failure, receipt_metadata)
+        fde_connection = False
         try:
             config, tool_name = self._resolve_mcp_config(tool)
+            fde_connection = is_fde_connection(config)
             policy = self._execution_policy(
                 tool,
                 timeout_seconds_override=timeout_seconds_override,
             )
+            # 业务委托仅放入本次连接副本，发现凭据不参与业务执行。
+            config = delegated_config(self.db, tool, config, trusted_context,
+                invocation_id, policy.timeout_seconds)
             if config.get("apps_mode") == "auto":
                 envelope = execute_mcp_tool_result(
                     config,
@@ -431,13 +443,21 @@ class ToolExecutor:
                 data=envelope.get("data"),
                 error=None,
                 mcp_app=app_descriptor,
-                mcp_metadata=(
-                    envelope.get("meta") if isinstance(envelope.get("meta"), dict) else {}
-                ),
+                mcp_metadata=receipt_metadata(envelope.get("meta"), protected=fde_connection,
+                                              tool=tool_name, data=envelope.get("data")),
             )
+        except BridgeError as exc:
+            return self._error(tool.name, exc.code, str(exc))
         except MCPClientError as exc:
+            if fde_connection:
+                result = self._error(tool.name, *public_mcp_failure(exc))
+                if confirmed_write_rejection(exc):
+                    result.mcp_metadata = {'kr_mcp_no_write': True}
+                return result
             return self._error(tool.name, "MCP_ERROR", str(exc))
         except Exception as exc:
+            if fde_connection:
+                return self._error(tool.name, *public_mcp_failure(exc))
             return self._error(tool.name, "MCP_EXECUTION_ERROR", str(exc))
 
     def _execution_policy(

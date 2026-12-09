@@ -50,8 +50,10 @@ WECOM_MEDIA_HOSTS = {"ww-aibot-img-1258476243.cos.ap-guangzhou.myqcloud.com"}
 WECOM_STREAM_MIN_INTERVAL_SECONDS = 0.5
 WECOM_PROGRESS_FRAMES = ("📖", "📗", "📘", "📙", "📕")
 WECOM_PROCESSING_FRAMES = ("⏳", "⌛")
-# The mobile client truncates long stream cards more aggressively than desktop.
-WECOM_STREAM_MAX_BYTES = 1800
+# 企微单段流式正文预算由服务端环境配置，不能通过模型上下文 Token 预算修改。
+# 官方 SDK 的 content 上限为 20480 字节；未配置时保留存量 1800 字节预算。
+from app.tools.wecom_stream_pages import stream_max_bytes
+WECOM_STREAM_MAX_BYTES = stream_max_bytes()
 
 
 def validate_wecom_media_url(url: str) -> bool:
@@ -327,6 +329,8 @@ class WeComStreamReply:
         self._processing_key: str | None = None
         self._last_progress_sent = ""
         self._last_answer_sent = ""
+        # 已 ACK 的正文段按稳定 stream_id 更新，长回复不再触发整篇降级重发。
+        self._answer_pages_sent: dict[str, str] = {}
         self._skill_names = dict(skill_names or {})
         self._step_names = dict(step_names or {})
         self._worker = threading.Thread(
@@ -512,16 +516,13 @@ class WeComStreamReply:
                 finished = self._finished
                 progress = self._render_progress_unlocked()
                 answer = self._answer.strip()
+            from app.tools.wecom_stream_pages import answer_operations
             operations: list[tuple[str, str, bool]] = []
-            if finished:
-                operations.append((self._stream_id, progress, True))
-                if answer:
-                    operations.append((self._answer_stream_id, answer, True))
-            else:
-                if progress != self._last_progress_sent:
-                    operations.append((self._stream_id, progress, False))
-                if answer and answer != self._last_answer_sent:
-                    operations.append((self._answer_stream_id, answer, False))
+            if finished or progress != self._last_progress_sent:
+                operations.append((self._stream_id, progress, finished))
+            # 维持配置的单段字节限制；同一段只更新自身，全部收到结束 ACK 才算成功。
+            operations.extend(answer_operations(self._answer_stream_id, answer,
+                self._answer_pages_sent, finished=finished, max_bytes=WECOM_STREAM_MAX_BYTES))
             for stream_id, content, stream_finished in operations:
                 if not content:
                     continue
@@ -551,6 +552,7 @@ class WeComStreamReply:
                         self._last_progress_sent = content
                     else:
                         self._last_answer_sent = content
+                        self._answer_pages_sent[stream_id] = content
                 except Exception:
                     logger.exception("企微流式回复失败 binding=%s", self._binding.id)
                     with self._condition:

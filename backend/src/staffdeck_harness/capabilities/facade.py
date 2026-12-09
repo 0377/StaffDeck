@@ -33,7 +33,7 @@ from app.core.harness_capability_invoker import (
     _workspace_root,
 )
 from app.core.harness_session_cleanup import harness_task_workspace_path
-from app.db.models import GeneralSkill, KnowledgeBase, MCPServer, ModelConfig, Tool
+from app.db.models import GeneralSkill, KnowledgeBase, ModelConfig, Tool
 from app.harness import (
     HarnessArtifactAccessError,
     HarnessExecutor,
@@ -190,10 +190,11 @@ class ToolFacade:
         ref = projection.live_resource_ref(db, ctx.tenant_id, "tool", row, agent=self.d.agent_row)
         op = {"http": "tool.invoke/v1", "mcp": "mcp.invoke/v1", "a2a": "a2a.invoke/v1"}.get(row.tool_type, "tool.invoke/v1")
         self.d.guard.require(self.d.security_context, op, ref)
-        if row.tool_type == "mcp" and row.mcp_server_id:
-            server = db.get(MCPServer, row.mcp_server_id)
-            if server is not None:
-                self.d.guard.require(self.d.security_context, "mcp.invoke/v1", projection.live_resource_ref(db, ctx.tenant_id, "mcp_server", server, agent=self.d.agent_row))
+        if row.tool_type == "mcp":
+            # 连接使用关系来自本次已绑定子工具，不要求公开接口不存在的服务器绑定。
+            from app.tools.kr_mcp_resources import server_ref_for_tool
+            server_ref = server_ref_for_tool(db, ctx.tenant_id, row, agent=self.d.agent_row)
+            self.d.guard.require(self.d.security_context, "mcp.invoke/v1", server_ref)
         remaining = self.d.remaining_seconds() if self.d.remaining_seconds else None
         result = ToolExecutor(db).execute(
             ctx.tenant_id,
@@ -202,18 +203,31 @@ class ToolFacade:
             agent_id=None if not ctx.agent_id or ctx.agent_id.endswith(":overall") else ctx.agent_id,
             session_id=ctx.session_id,
             invocation_id=inv.invocation_id,
+            # 传递宿主生成的身份、运行和消息上下文，不从模型参数构造。
+            trusted_context=ctx,
             timeout_seconds_override=remaining,
         )
         payload = result.model_dump(mode="json")
         app_descriptor = payload.pop("mcp_app", None)
-        payload.pop("mcp_metadata", None)
+        metadata = payload.pop("mcp_metadata", {})
+        # 只传递执行器核验的内部回执标记，工具元数据不进入公开结果。
+        receipt_flags = {
+            key: True for key in ("kr_mcp_receipt", "kr_mcp_no_write")
+            if row.tool_type == "mcp" and metadata.get(key) is True
+        }
         if payload.get("success") is not True:
             err = payload.get("error") or {}
-            return ModuleResult.fail(str(err.get("code") or "TOOL_ERROR"), str(err.get("message") or "工具调用失败"), extensions={"raw": payload})
+            return ModuleResult.fail(
+                str(err.get("code") or "TOOL_ERROR"),
+                str(err.get("message") or "工具调用失败"),
+                extensions={"raw": payload, **receipt_flags},
+            )
         if isinstance(app_descriptor, dict):
             app_descriptor["initial_result"] = payload.get("data")
             self.d.emit("harness_mcp_app_view", {"tool_name": row.name, "mcp_app": app_descriptor})
-        return ModuleResult.ok(payload.get("data"), artifacts=tuple(payload.get("artifacts") or ()))
+        return ModuleResult.ok(
+            payload.get("data"), artifacts=tuple(payload.get("artifacts") or ()), extensions=receipt_flags,
+        )
 
 
 class SandboxFacade:

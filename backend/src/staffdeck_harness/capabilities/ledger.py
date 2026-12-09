@@ -204,7 +204,8 @@ class InvocationLedger:
             status = "completed"
         else:
             code = str((result.error or {}).get("code") or "")
-            if code in NOT_SENT_CODES or not entry.invocation.side_effecting:
+            rejected = result.extensions.get("kr_mcp_no_write") is True
+            if rejected or code in NOT_SENT_CODES or not entry.invocation.side_effecting:
                 status = "failed"
                 changes["logical_action_key"] = None
             else:
