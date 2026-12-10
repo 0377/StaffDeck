@@ -2,8 +2,11 @@
 
 from datetime import timedelta
 import hashlib
+from io import BytesIO
 import re
 from pathlib import PurePosixPath
+from zipfile import BadZipFile, ZipFile
+from zlib import error as ZlibError
 
 from pydantic import ValidationError
 from sqlmodel import Session, select
@@ -11,7 +14,10 @@ from sqlmodel import Session, select
 from app.channels.attachment_bridge import channel_attachment_cache_id
 from app.channels.media import MAX_CHANNEL_MEDIA_BYTES
 from app.channels.service_identity import external_account_scope, find_channel_identity
-from app.db.models import ChannelDelivery, ChannelInboundEvent, ChatSession, Message, utc_now
+from app.db.models import (
+    ChannelDelivery, ChannelInboundEvent, ChatSession, HarnessInvocationRecord, HarnessRunRecord,
+    Message, utc_now,
+)
 from app.harness.artifacts import HarnessArtifactAccessError, normalize_harness_artifact_path, open_harness_artifact
 from app.session.attachment_store import read_staged_chat_attachment
 from app.session.session_schema import ChatAttachmentRead
@@ -24,6 +30,10 @@ NATURAL_PACK = re.compile(
 )
 FILES_KIND = "wecom_reimbursement_file"
 _FILES_BLOCKED = "reimbursement_files_blocked"
+_UPLOAD_RECEIPT = "reimbursement_upload_receipt"
+_INCOMPLETE_INSTRUCTIONS = (
+    "本批有附件无法重新读取。请提示用户补传并停止生成 ZIP，不使用会话记忆补猜。"
+)
 _DELIVERY_INSTRUCTIONS = (
     "请把同名 XLSX 和 ZIP 放在 outputs/，ZIP 内须保留每份有效凭证的原始字节。"
     "回复汇总金额并提示文件将以本私聊里的文件卡片交付，勿发送外链、内部路径或调用业务写入。"
@@ -31,17 +41,17 @@ _DELIVERY_INSTRUCTIONS = (
 
 
 def _is_pack_request(text: str) -> bool:
-    """入口与出站使用同一打包意图，区分用户指令和报销材料咨询。"""
+    """识别开启打包的用户指令，区分报销材料咨询。"""
     return text.startswith(BATCH_PACK) or NATURAL_PACK.match(text) is not None
 
 
 def _recent_uploads(
     db: Session, session: ChatSession, rows: list[Message], *, started: bool,
-) -> list[ChatAttachmentRead] | None:
+) -> tuple[list[ChatAttachmentRead], int]:
     """从当前私聊入站事件恢复原件，未显式开批时以最近一组连续上传为准。"""
     sender = (session.channel_target_json or {}).get("to_user_id")
     if not sender or not session.user_id or not session.channel_binding_id or not rows:
-        return []
+        return [], 0
     # 通过本会话固定的渠道绑定查询事件，不能把历史打包消息携带的附件当成上传。
     event_ids = [(row.metadata_json or {}).get("client_turn_id") for row in rows]
     events = {event.event_id: event for event in db.exec(select(ChannelInboundEvent).where(
@@ -51,6 +61,7 @@ def _recent_uploads(
         ChannelInboundEvent.event_id.in_([key for key in event_ids if isinstance(key, str)]),
     ))}
     uploads = []
+    missing = 0
     for row, event_id in zip(rows, event_ids):
         event = events.get(event_id) if isinstance(event_id, str) else None
         inbound = ((event.payload_json or {}).get("inbound") or {}) if event else {}
@@ -63,32 +74,76 @@ def _recent_uploads(
             if not started:
                 break
             continue
-        try:
-            parts = [ChatAttachmentRead.model_validate(raw)
-                     for raw in (row.metadata_json or {}).get("attachments") or ()]
-        except ValidationError:
-            return None
         expected = {channel_attachment_cache_id(
             tenant_id=session.tenant_id, user_id=session.user_id,
             binding_id=session.channel_binding_id, event_id=event_id, index=index,
         ) for index in range(1, count + 1)}
-        if len(parts) != count or {part.id for part in parts} != expected:
-            # 入站收到了附件但暂存不完整，整批提示补传，避免交付缺原件的正式 ZIP。
-            return None
-        uploads.append(parts)
-    return [part for parts in reversed(uploads) for part in parts]
+        parts = {}
+        for raw in (row.metadata_json or {}).get("attachments") or ():
+            try:
+                part = ChatAttachmentRead.model_validate(raw)
+            except ValidationError:
+                continue
+            if part.id in expected:
+                parts[part.id] = part
+        missing += count - len(parts)
+        uploads.append(list(parts.values()))
+    return [part for parts in reversed(uploads) for part in parts], missing
+
+
+def _verified_parts(session, parts):
+    """只登记字节可读且摘要一致的本人暂存文件，重复原件按摘要计一次。"""
+    selected = {}
+    invalid = 0
+    for item in parts:
+        digest = item.sha256
+        if digest in selected:
+            continue
+        if not digest or not 0 < item.size <= MAX_CHANNEL_MEDIA_BYTES or read_staged_chat_attachment(
+            item, tenant_id=session.tenant_id, user_id=session.user_id,
+        ) is None:
+            invalid += 1
+            continue
+        selected[digest] = item
+    return list(selected.values()), invalid
+
+
+def _record_receipt(db, event, parts, missing):
+    if event is None:
+        return
+    payload = dict(event.payload_json or {})
+    if parts or missing:
+        payload[_UPLOAD_RECEIPT] = {
+            "missing": missing, "originals": {item.sha256: item.size for item in parts},
+        }
+    else:
+        payload.pop(_UPLOAD_RECEIPT, None)
+    if missing:
+        payload[_FILES_BLOCKED] = True
+    else:
+        payload.pop(_FILES_BLOCKED, None)
+    if payload != event.payload_json:
+        event.payload_json = payload
+        db.add(event)
 
 
 def collect_batch(
     db, session, text, current, *, inbound_event: ChannelInboundEvent | None = None,
 ):
     """挂载本批暂存文件，或让整理回合使用当前任务沙箱已有的原件。"""
-    if text.startswith(BATCH_START):
-        return current, (
-            "用户刚开始一个新的报销材料批次。请确认可以分条发图片和文件，"
-            "收齐后发送「打包本批报销材料」。当前只收集材料，不生成文件或发起申报。"
-        )
+    payload = (inbound_event.payload_json or {}) if inbound_event is not None else {}
+    declared = len((payload.get("inbound") or {}).get("attachments") or ())
+    missing = max(0, declared - len(current))
     if not _is_pack_request(text):
+        parts, invalid = _verified_parts(session, current) if declared else (current, 0)
+        _record_receipt(db, inbound_event, parts if declared else [], missing + invalid)
+        if missing or invalid:
+            return parts, "本轮有附件未能读取。请说明缺口，提示补传，避免声称文件已收齐。"
+        if text.startswith(BATCH_START):
+            return current, (
+                "用户刚开始一个新的报销材料批次。请确认可以分条发图片和文件，"
+                "收齐后发送「打包本批报销材料」。当前只收集材料，不生成文件或发起申报。"
+            )
         return current, None
     implicit = not text.startswith(BATCH_PACK)
     rows = db.exec(select(Message).where(
@@ -109,8 +164,9 @@ def collect_batch(
         if started:
             break
 
-    if implicit:
-        previous = _recent_uploads(db, session, batch_rows, started=started)
+    if implicit or (started and getattr(session, "channel_binding_id", None)):
+        previous, historical_missing = _recent_uploads(db, session, batch_rows, started=started)
+        missing += historical_missing
     elif started:
         # 保留显式批次的重试语义，能从本次开启点重取同批原件。
         for row in batch_rows:
@@ -123,26 +179,12 @@ def collect_batch(
                         continue
         previous.reverse()
 
-    selected = {}
-    event_payload = (inbound_event.payload_json or {}) if inbound_event is not None else {}
-    inbound = event_payload.get("inbound") or {}
-    unreadable = previous is None or len(inbound.get("attachments") or ()) > len(current)
-    for item in (previous or []) + current:
-        digest = item.sha256
-        if digest in selected:
-            continue
-        if not digest or not 0 < item.size <= MAX_CHANNEL_MEDIA_BYTES or read_staged_chat_attachment(
-            item, tenant_id=session.tenant_id, user_id=session.user_id,
-        ) is None:
-            unreadable = True
-            continue
-        selected[digest] = item
-    if inbound_event is not None and bool(event_payload.get(_FILES_BLOCKED)) != unreadable:
-        # 持久化本次已知的收件失败，出站从同一可信事件核对，避免投递缺原件的包。
-        inbound_event.payload_json = {**event_payload, _FILES_BLOCKED: unreadable}
-        db.add(inbound_event)
-    if unreadable:
-        return [], "本批有附件无法重新读取。请提示用户补传并停止生成 ZIP，不使用会话记忆补猜。"
+    selected, invalid = _verified_parts(session, previous + current)
+    missing += invalid
+    _record_receipt(db, inbound_event, selected, missing)
+    if missing:
+        # 其余原件仍留在同一任务沙箱，补传时只需要补齐缺件。
+        return selected, _INCOMPLETE_INSTRUCTIONS
     if not selected:
         if implicit:
             return [], (
@@ -151,15 +193,20 @@ def collect_batch(
                 + _DELIVERY_INSTRUCTIONS
             )
         return [], "本批没有可读取的附件。请提示先发送「开始收集报销材料」，再上传文件并请求打包。不要生成文件。"
-    return list(selected.values()), (
+    return selected, (
         "本轮已挂载同一私聊内本批的附件。可合并当前任务沙箱中已确认属于本批的原件，按 SHA-256 去重。"
         + _DELIVERY_INSTRUCTIONS
     )
 
 
-def _artifact_pairs(metadata):
+def _artifact_key(frame, item):
+    return frame, item.get("path"), item.get("sha256")
+
+
+def _artifact_pairs(metadata, stale=()):
     """只接受本轮运行时发布的 outputs/ 下同名工作簿和 ZIP。"""
-    if metadata.get("runtime_error_code"):
+    frame_ids = metadata.get("task_frame_ids")
+    if metadata.get("runtime_error_code") or not isinstance(frame_ids, list) or not frame_ids:
         return []
     pairs = {}
     for item in metadata.get("harness_artifacts") or ():
@@ -176,9 +223,16 @@ def _artifact_pairs(metadata):
         frame = item.get("task_frame_id")
         digest = item.get("sha256")
         size = item.get("size")
-        if not frame or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+        # 助手回复同时展示同会话历史产物，文件投递只采纳本轮的任务帧。
+        if (
+            frame not in frame_ids
+            or not isinstance(digest, str)
+            or not re.fullmatch("[a-f0-9]{64}", digest)
+        ):
             continue
         if not isinstance(size, int) or not 0 < size <= MAX_CHANNEL_MEDIA_BYTES:
+            continue
+        if _artifact_key(frame, item) in stale:
             continue
         pairs.setdefault((frame, path.stem), {})[path.suffix.lower()] = {**item, "path": path.as_posix()}
     return [pair for pair in pairs.values() if pair.keys() == {".zip", ".xlsx"}]
@@ -207,6 +261,142 @@ def _private_origin(db, binding, session, event_id):
     return event, sender
 
 
+def _prior_runs(db, session, user_message, frames):
+    return db.exec(
+        select(HarnessRunRecord, Message)
+        .join(Message, Message.id == HarnessRunRecord.source_turn_id)
+        .where(
+            HarnessRunRecord.tenant_id == session.tenant_id,
+            HarnessRunRecord.session_id == session.id,
+            HarnessRunRecord.task_id.in_(frames),
+            Message.tenant_id == session.tenant_id,
+            Message.session_id == session.id,
+            Message.role == "user",
+            Message.id != user_message.id,
+            Message.created_at <= user_message.created_at,
+        )
+        .order_by(HarnessRunRecord.created_at.desc(), HarnessRunRecord.id.desc())
+    ).all()
+
+
+def _completed_runs(db, session, turn_id, frames):
+    return db.exec(select(HarnessRunRecord).where(
+        HarnessRunRecord.tenant_id == session.tenant_id,
+        HarnessRunRecord.session_id == session.id,
+        HarnessRunRecord.source_turn_id == turn_id,
+        HarnessRunRecord.task_id.in_(frames),
+        HarnessRunRecord.status == "completed",
+    ).order_by(HarnessRunRecord.created_at, HarnessRunRecord.id)).all()
+
+
+def _fresh_artifact_pairs(db, session, metadata, runs, previous_runs):
+    """检查点保留同一任务的旧产物，只有本轮生成或显式重新发布的文件可以组成正式包。"""
+    stale = {
+        _artifact_key(run.task_id, item)
+        for run, _ in previous_runs
+        for item in (run.result_json or {}).get("artifacts") or ()
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+        and isinstance(item.get("sha256"), str) and item.get("task_frame_id") == run.task_id
+    }
+    if stale:
+        current = {run.id: run.task_id for run in runs}
+        for call in db.exec(select(HarnessInvocationRecord).where(
+            HarnessInvocationRecord.tenant_id == session.tenant_id,
+            HarnessInvocationRecord.session_id == session.id,
+            HarnessInvocationRecord.run_id.in_(current),
+            HarnessInvocationRecord.tool_name == "sandbox:sandbox.execute/v1",
+            HarnessInvocationRecord.status == "completed",
+            HarnessInvocationRecord.replayed_from_invocation_id.is_(None),
+        )):
+            if (call.arguments_json or {}).get("tool") != "publish_artifact" or (
+                (call.result_json or {}).get("success") is not True
+            ):
+                continue
+            data = (call.result_json or {}).get("data") or {}
+            if isinstance(data.get("path"), str) and isinstance(data.get("sha256"), str):
+                stale.discard(_artifact_key(current[call.run_id], data))
+    # 回复的产物视图按路径合并，可能只保留了检查点中的旧版本。
+    # 同一路径被重做时，以本轮运行明细中的末次产物为准。
+    artifacts = list(metadata.get("harness_artifacts") or ())
+    artifacts.extend(
+        item for run in runs for item in (run.result_json or {}).get("artifacts") or ()
+        if isinstance(item, dict) and item.get("task_frame_id") == run.task_id
+    )
+    return _artifact_pairs({**metadata, "harness_artifacts": artifacts}, stale)
+
+
+def _resumed_originals(db, binding, session, origin, previous_runs):
+    """按同一任务、同一发送方的回执核销缺件，重复字节只算一次。"""
+    events = [origin[0]]
+    seen = set()
+    for _, message in previous_runs:
+        if message.id in seen:
+            continue
+        seen.add(message.id)
+        command = message.content.strip()
+        metadata = message.metadata_json or {}
+        source = _private_origin(db, binding, session, metadata.get("client_turn_id"))
+        if source is None or source[1] != origin[1]:
+            if _is_pack_request(command):
+                return None
+            continue
+        events.append(source[0])
+        if _is_pack_request(command):
+            if (command.startswith(BATCH_PACK) and not metadata.get("attachments")
+                    and not (source[0].payload_json or {}).get(_FILES_BLOCKED)):
+                return None
+            break
+    else:
+        return None
+
+    known = set()
+    required = {}
+    missing = 0
+    for event in reversed(events):
+        payload = event.payload_json or {}
+        receipt = payload.get(_UPLOAD_RECEIPT)
+        if not receipt:
+            if payload.get(_FILES_BLOCKED):
+                # 旧版本只记失败状态，无法安全推定当时缺了几份。
+                return None
+            continue
+        originals = receipt["originals"]
+        for digest, size in originals.items():
+            if missing and digest not in known:
+                required[digest] = size
+                missing -= 1
+        known.update(originals)
+        if receipt["missing"]:
+            missing += receipt["missing"]
+            required.update(originals)
+    return required if missing == 0 else None
+
+
+def _archives_cover_originals(db, session, pairs, required):
+    """补传恢复投递前，确认本轮 ZIP 实际包含已核验的原件字节。"""
+    remaining = dict(required)
+    # 只解压可能匹配的项，校验读取量按需要证明的原件大小计。
+    remaining_budget = sum(remaining.values()) + MAX_CHANNEL_MEDIA_BYTES
+    try:
+        for pair in pairs:
+            data = _verified_artifact_bytes(db, session, pair[".zip"])
+            with ZipFile(BytesIO(data)) as archive:
+                for member in archive.infolist():
+                    if member.is_dir() or member.file_size not in remaining.values():
+                        continue
+                    remaining_budget -= member.file_size
+                    if remaining_budget < 0:
+                        return False
+                    with archive.open(member) as entry:
+                        digest = hashlib.file_digest(entry, "sha256").hexdigest()
+                    remaining.pop(digest, None)
+                    if not remaining:
+                        return True
+    except (BadZipFile, EOFError, OSError, RuntimeError, ValueError, ZlibError):
+        return False
+    return not remaining
+
+
 def stage_files(db, binding, session, message, client_turn_id, reply_key):
     metadata = message.metadata_json or {}
     user_message_id = metadata.get("user_message_id")
@@ -216,8 +406,11 @@ def stage_files(db, binding, session, message, client_turn_id, reply_key):
         return
     user_metadata = user_message.metadata_json or {}
     command = user_message.content.strip()
-    if (not _is_pack_request(command) or user_metadata.get("client_turn_id") != client_turn_id
+    if (user_metadata.get("client_turn_id") != client_turn_id or command.startswith(BATCH_START)
             or (command.startswith(BATCH_PACK) and not user_metadata.get("attachments"))):
+        return
+    frame_ids = metadata.get("task_frame_ids")
+    if metadata.get("runtime_error_code") or not isinstance(frame_ids, list) or not frame_ids:
         return
     origin = _private_origin(db, binding, session, client_turn_id)
     if origin is None:
@@ -226,7 +419,27 @@ def stage_files(db, binding, session, message, client_turn_id, reply_key):
     # 普通整理可以只用沙箱原件。已知收件失败的回合仍不能投递正式产物。
     if (event.payload_json or {}).get(_FILES_BLOCKED):
         return
-    for pair in _artifact_pairs(metadata):
+    runs = _completed_runs(db, session, user_message.id, frame_ids)
+    frames = {run.task_id for run in runs}
+    if not frames:
+        return
+    history = _prior_runs(db, session, user_message, frames)
+    pairs = _fresh_artifact_pairs(db, session, metadata, runs, history)
+    if not pairs:
+        return
+    if not _is_pack_request(command):
+        # 普通确认可以沿原任务续跑。此前缺件时同时验证补传回执与实际 ZIP。
+        for frame in frames.copy():
+            required = _resumed_originals(
+                db, binding, session, origin, [(run, row) for run, row in history if run.task_id == frame],
+            )
+            if required is None or (required and not _archives_cover_originals(
+                db, session, [pair for pair in pairs if pair[".zip"]["task_frame_id"] == frame], required,
+            )):
+                frames.remove(frame)
+    for pair in pairs:
+        if pair[".xlsx"]["task_frame_id"] not in frames:
+            continue
         for item in (pair[".xlsx"], pair[".zip"]):
             identity = hashlib.sha256((str(item["task_frame_id"]) + ":" + item["path"]).encode()).hexdigest()
             key = f"{reply_key}:file:{identity}"
@@ -235,7 +448,7 @@ def stage_files(db, binding, session, message, client_turn_id, reply_key):
             db.add(ChannelDelivery(
                 tenant_id=session.tenant_id, binding_id=binding.id, session_id=session.id,
                 message_id=message.id, target_json={"to_user_id": recipient, "event_id": event.event_id,
-                    "frame": item["task_frame_id"], "path": item["path"]},
+                    "frame": item["task_frame_id"], "path": item["path"], "sha256": item["sha256"]},
                 kind=FILES_KIND, text="", next_attempt_at=utc_now(), idempotency_key=key,
             ))
 
@@ -266,8 +479,6 @@ def stage_failure_notice(db, binding, session, delivery):
 
 def send_file(db, adapter, binding, session, delivery):
     """回传生成文件前按当前绑定、发送者、发布记录和 SHA-256 重新核验。"""
-    from app.core.harness_session_cleanup import harness_task_workspace_path
-
     target = delivery.target_json or {}
     origin = _private_origin(db, binding, session, target.get("event_id"))
     message = db.get(Message, delivery.message_id)
@@ -275,10 +486,29 @@ def send_file(db, adapter, binding, session, delivery):
             or message.role != "assistant" or message.session_id != session.id
             or message.tenant_id != session.tenant_id):
         raise FileDeliveryRejected("企微文件投递的会话或身份已失效")
-    item = next((a for pair in _artifact_pairs(message.metadata_json or {}) for a in pair.values()
-                 if (a["task_frame_id"], a["path"]) == (target.get("frame"), target.get("path"))), None)
-    if item is None:
+    metadata = message.metadata_json or {}
+    user_message_id = metadata.get("user_message_id")
+    user_message = db.get(Message, user_message_id) if user_message_id else None
+    if (not user_message or user_message.role != "user" or user_message.session_id != session.id
+            or user_message.tenant_id != session.tenant_id
+            or (user_message.metadata_json or {}).get("client_turn_id") != target.get("event_id")
+            or (origin[0].payload_json or {}).get(_FILES_BLOCKED)):
         raise FileDeliveryRejected("报销文件已不在本轮发布清单中")
+    runs = _completed_runs(db, session, user_message.id, [target.get("frame")])
+    history = _prior_runs(db, session, user_message, {run.task_id for run in runs}) if runs else []
+    pairs = _fresh_artifact_pairs(db, session, metadata, runs, history) if runs else []
+    item = next((a for pair in pairs for a in pair.values()
+                 if (a["task_frame_id"], a["path"]) == (target.get("frame"), target.get("path"))), None)
+    if item is None or (target.get("sha256") and target["sha256"] != item["sha256"]):
+        raise FileDeliveryRejected("报销文件已不在本轮发布清单中")
+    data = _verified_artifact_bytes(db, session, item)
+    adapter.send_file(binding, origin[1], PurePosixPath(item["path"]).name, data)
+
+
+def _verified_artifact_bytes(db, session, item):
+    """补件核验和实际发送共用文件读取与摘要校验，防止检查后文件被替换。"""
+    from app.core.harness_session_cleanup import harness_task_workspace_path
+
     try:
         workspace = harness_task_workspace_path(tenant_id=session.tenant_id, session_id=session.id,
                                                 task_frame_id=item["task_frame_id"], db=db)
@@ -293,4 +523,4 @@ def send_file(db, adapter, binding, session, delivery):
         raise FileDeliveryRejected("报销文件已不可读取") from None
     if hashlib.sha256(data).hexdigest() != item["sha256"] or not data.startswith(b"PK\x03\x04"):
         raise FileDeliveryRejected("报销文件完整性校验失败")
-    adapter.send_file(binding, origin[1], PurePosixPath(item["path"]).name, data)
+    return data
