@@ -12,9 +12,14 @@ from staffdeck_harness.contracts.http_task import HttpTaskDefinition
 
 def local_definition(db, inv, *, active_sop_id=None):
     from app.db.models import Tool
+    from app.tools.zentao_it_ticket import TOOL_ID as ZENTAO_IT_TICKET_ID
+
     row = db.get(Tool, inv.binding_id)
     if row is None or row.tenant_id != inv.context.tenant_id or not row.enabled:
         raise ModuleSdkError("工具已停用或不存在", code="RESOURCE_UNAVAILABLE")
+    # 工单适配器需要 ToolFacade 传递可信回合和 SOP；通用 HTTP 定义只包含请求参数。
+    if row.id == ZENTAO_IT_TICKET_ID:
+        return None
     if row.tool_type != "http":
         return None
     from app.tools.tool_executor import ToolExecutor

@@ -188,6 +188,11 @@ class ToolExecutor:
         retry_before_send: bool = False,
     ) -> HttpExecutionResponse:
         """Execute HTTP while retaining the response status for async protocols."""
+        if tool.id == zentao_it_ticket.TOOL_ID:
+            # 通用传输和后台任务没有报修确认上下文，禁止直接向禅道提交。
+            return HttpExecutionResponse(result=self._error(
+                tool.name, "NOT_ALLOWED", "请通过 IT 的故障报修流程登记。",
+            ))
         if invalid := self._validate_http_arguments(tool, arguments):
             return HttpExecutionResponse(result=invalid)
         url = tool.url

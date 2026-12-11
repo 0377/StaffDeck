@@ -15,6 +15,7 @@ from staffdeck_harness.capabilities.ledger import InvocationLedger
 from staffdeck_harness.composition.local_sources import LocalResourceCatalog
 from staffdeck_harness.contracts.errors import OutcomeUnknown
 from staffdeck_harness.contracts.invocation import InvocationContext, ModuleInvocation, ModuleResult
+from staffdeck_harness.runtime.external_tasks import local_definition
 
 
 @pytest.fixture
@@ -121,6 +122,30 @@ def test_executor_rejects_untrusted_context_and_old_mock_target(db, context, tra
     row.url = "http://mock.invalid/api/mock/it/ticket_create"
     assert executor.execute(context.tenant_id, call).error.code == "TOOL_NOT_AVAILABLE"
     assert not requests
+
+
+def test_harness_http_provider_delegates_to_trusted_executor(db, context, transport, monkeypatch):
+    requests, responses = transport
+    arguments = {"employee_id": "007", "title": "终端异常", "description": "一台终端无法启动"}
+    invocation = ModuleInvocation("call", "tool", "tool.invoke/v1",
+                                  {**arguments, "tool_id": ticket.TOOL_ID}, context,
+                                  binding_id=ticket.TOOL_ID)
+    assert local_definition(db, invocation, active_sop_id=ticket.SOP_ID) is None
+    executor = ToolExecutor(db)
+    row = db.get(Tool, ticket.TOOL_ID)
+    assert executor.execute_sync_http(row, arguments).error.code == "NOT_ALLOWED"
+    assert not requests
+
+    monkeypatch.setattr(executor, "scope_error", lambda *args, **kwargs: None)
+    responses.extend([(200, {"token": "mock-token"}), (200, {"id": 602}),
+                      (200, {"id": 602, "product": 21, "assignedTo": "shibing",
+                             "openedBy": "shibing"})])
+    result = executor.execute(
+        context.tenant_id, ToolCall(name=ticket.TOOL_NAME, arguments=arguments),
+        active_skill_id=ticket.SOP_ID, agent_id=context.agent_id, trusted_context=context,
+    )
+    assert result.success and result.data["bug_id"] == 602
+    assert sum(r.url.path.endswith("/bugs") and r.method == "POST" for r in requests) == 1
 
 
 def test_login_rejection_does_not_send_business_write(db, context, transport):
