@@ -193,9 +193,16 @@ class LocalResourceCatalog:
             not in {"disabled", "deleted", "archived"},
         )
         if resource_type == "tool":
+            from app.tools.zentao_it_ticket import TOOL_ID as ZENTAO_IT_TICKET_ID
+
             config = row.config_json or {}
             idem = config.get("idempotency") or {}
             replayable = idem.get("enabled") is not False
+            key_fields = tuple(idem.get("key_fields") or ())
+            if row.id == ZENTAO_IT_TICKET_ID:
+                # 同一报修步骤的重放沿用原回执，模型改写标题或描述也不能再次创建。
+                replayable = True
+                key_fields = ("tool_id",)
             related = ()
             if row.tool_type == "mcp":
                 # 目录和执行器复用授权投影。收货查询须回源，避免复用提交前的回执。
@@ -210,7 +217,7 @@ class LocalResourceCatalog:
                 operation={"mcp": "mcp.invoke/v1", "a2a": "a2a.invoke/v1"}.get(row.tool_type, operation),
                 side_effecting=row.tool_type != "a2a" and str(row.method or "").upper() in {"POST", "PUT", "PATCH", "DELETE"},
                 replayable=replayable,
-                idempotency_key_fields=tuple(idem.get("key_fields") or ()),
+                idempotency_key_fields=key_fields,
                 metadata={"tool_type": row.tool_type, "source_tool_name": row.name,
                           "display_name": row.display_name}, related_resources=related)
         if resource_type == "general_skill":

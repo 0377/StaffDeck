@@ -23,6 +23,7 @@ from app.agents.branching import visible_tool_rows
 from app.config import get_settings
 from app.db.models import ChatSession, ExternalBusinessTask, MCPServer, Tool, utc_now
 from app.security.internal_service import INTERNAL_SERVICE_HEADER, internal_service_token
+from app.tools import zentao_it_ticket
 from app.tools.a2a_client import A2AClient, A2AClientError
 from app.tools.external_tasks import callback_token_hash, new_callback_token
 from app.tools.http_request import prepare_get_request
@@ -84,6 +85,21 @@ class ToolExecutor:
         denied = self.scope_error(tool, agent_id=agent_id, active_skill_id=active_skill_id)
         if denied is not None:
             return denied
+
+        if tool.id == zentao_it_ticket.TOOL_ID:
+            # 原工具只走受控的禅道适配，部署切换期间也不会回到模拟写入。
+            if (tool.name, tool.tool_type, tool.method, tool.url) != (
+                zentao_it_ticket.TOOL_NAME, "http", "POST", zentao_it_ticket.CREATE_URL
+            ):
+                return self._error(tool.name, "TOOL_NOT_AVAILABLE", "IT 工单登记尚未接通禅道。")
+            invalid = self._validate_http_arguments(tool, tool_call.arguments)
+            if invalid:
+                return invalid
+            policy = self._execution_policy(tool, timeout_seconds_override=timeout_seconds_override)
+            return zentao_it_ticket.register_ticket(
+                self.db, tool_call.arguments, context=trusted_context, active_skill_id=active_skill_id,
+                timeout=policy.timeout_seconds,
+            )
 
         if (tool.tool_type or "http") == "mcp":
             return self._execute_mcp_tool(
