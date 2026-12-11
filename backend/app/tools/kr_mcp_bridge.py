@@ -150,6 +150,9 @@ def is_fde_connection(connection):
 
 def public_mcp_failure(error):
     """还原中台业务拒绝和传输异常，工具在激活阶段未绑定仍由宿主单独判定。"""
+    rejection = _declared_write_rejection(error)
+    if rejection is not None:
+        return rejection
     content = _mcp_failure_content(error)
     if isinstance(content, dict):
         upstream = content.get("code")
@@ -185,8 +188,27 @@ def _mcp_failure_content(error):
     return content
 
 
+def _declared_write_rejection(error) -> tuple[str, str] | None:
+    """解析受信委托端点的公开回执，纯文本和传输异常无法声明未写入。"""
+    content = getattr(error, "structured_content", None)
+    if not isinstance(content, dict) or content.get("state") != "REJECTED":
+        return None
+    failure = content.get("publicFailure")
+    if not isinstance(failure, dict) or failure.get("writeOutcome") != "NOT_APPLIED":
+        return None
+    code, message = failure.get("code"), failure.get("message")
+    if not isinstance(code, str) or not re.fullmatch(r"KR_MCP_[A-Z][A-Z0-9_]{0,63}", code):
+        return None
+    if (not isinstance(message, str) or not message.strip()
+            or len(message) > 500 or not message.isprintable()):
+        return None
+    return code, message
+
+
 def confirmed_write_rejection(error):
-    """仅接受受信端点给出的结构化拒绝和已知业务码，传输失败继续保留未知状态。"""
+    """识别提供方声明的未写入回执，同时兼容存量数值码。"""
+    if _declared_write_rejection(error) is not None:
+        return True
     content = getattr(error, "structured_content", None)
     if not isinstance(content, dict) or content.get("state") != "REJECTED":
         return False
