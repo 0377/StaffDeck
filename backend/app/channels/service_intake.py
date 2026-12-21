@@ -247,6 +247,10 @@ def _finish_owned_inbound(
         .values(**values)
         .execution_options(synchronize_session=False)
     )
+    if not result.rowcount:
+        # 已失去事件所有权时，不能另外提交本次尚未落库的附件索引和回执。
+        db.rollback()
+        return False
     db.commit()
     return result.rowcount == 1
 
@@ -1657,6 +1661,31 @@ def _process_inbound(
             actor = db.get(User, user_id)
             if live_binding is None or actor is None:
                 return False
+            from app.channels.wecom_reimbursement import (
+                FINANCE_AGENT_ID,
+                pending_private_events,
+                stage_finance_upload,
+            )
+
+            # 仅改变财务企微私聊。群聊缺少 chatid 时适配器会降级，也不能误收为票据。
+            finance_private = (
+                binding.channel == "wecom" and current_agent_id == FINANCE_AGENT_ID
+                and turn_team_id is None and not inbound.is_group
+                and ((inbound.raw or {}).get("body") or {}).get("chattype") != "group"
+            )
+            if finance_private and not staged_event_pk:
+                # 直接调用入口与 SDK 收件箱使用同一份可回查的附件描述和发送人信息。
+                from app.channels.service_wecom_inbox import encode_wecom_replay_envelope
+
+                event.payload_json = encode_wecom_replay_envelope(inbound, account_scope=scope)
+            if finance_private and staged_event_pk:
+                earlier = pending_private_events(binding.id, inbound.from_user_id).where(
+                    ChannelInboundEvent.created_at < event.created_at,
+                )
+                if db.exec(earlier).first():
+                    # 后到的整理请求不可抢在尚未落库的附件前执行，由原收件队列重试。
+                    _finish_owned_inbound(db, event_id, status="received", retry_after_seconds=1)
+                    return False
             prepare_channel_execution(db, live_binding, event, chat_session, actor, inbound)
             from app.core.agent_loop import AgentLoop
 
@@ -1678,6 +1707,10 @@ def _process_inbound(
                         binding.id,
                         inbound.event_id,
                     )
+            if finance_private and stage_finance_upload(db, chat_session, event, inbound, attachments):
+                # 原件索引、延迟回执和入站完成状态同事务提交，不生成虚构的概括请求。
+                _finish_owned_inbound(db, event_id, status="done", processed=True)
+                return False
             # 团队绑定:重新挂到当前会话(跨 Session 边界只带 id)
             team = db.get(Team, turn_team_id) if turn_team_id else None
             user_message = _message_text(binding, inbound)
@@ -1688,6 +1721,7 @@ def _process_inbound(
 
                 attachments, context_injection = collect_batch(
                     db, chat_session, user_message, attachments, inbound_event=event,
+                    finance_private=finance_private,
                 )
             if team is not None:
                 # 注入团队上下文(花名册/未闭环任务/黑板/派任务格式),与主聊天端 TL 会话同语义

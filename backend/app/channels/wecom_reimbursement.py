@@ -9,6 +9,7 @@ from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
 from pydantic import ValidationError
+from sqlalchemy import delete
 from sqlmodel import Session, select
 
 from app.channels.attachment_bridge import channel_attachment_cache_id
@@ -29,6 +30,10 @@ NATURAL_PACK = re.compile(
     r"(?=$|[\s：:，,。；;、（(])"
 )
 FILES_KIND = "wecom_reimbursement_file"
+RECEIPT_KIND = "wecom_reimbursement_receipt"
+# KR 财务的稳定员工标识，不能按可编辑的名称或含“财务”的消息判断。
+FINANCE_AGENT_ID = "agent_f2828efc2a2a476d"
+_RECEIPT_DELAY = timedelta(seconds=10)
 _FILES_BLOCKED = "reimbursement_files_blocked"
 _UPLOAD_RECEIPT = "reimbursement_upload_receipt"
 _INCOMPLETE_INSTRUCTIONS = (
@@ -43,6 +48,107 @@ _DELIVERY_INSTRUCTIONS = (
 def _is_pack_request(text: str) -> bool:
     """识别开启打包的用户指令，区分报销材料咨询。"""
     return text.startswith(BATCH_PACK) or NATURAL_PACK.match(text) is not None
+
+
+def pending_private_events(binding_id, sender):
+    """同一私聊可能同时被 SDK 工作线程和持久化队列领取，按入站顺序收件。"""
+    return select(ChannelInboundEvent.id).where(
+        ChannelInboundEvent.binding_id == binding_id,
+        ChannelInboundEvent.channel == "wecom",
+        ChannelInboundEvent.status.in_(("received", "processing")),
+        ChannelInboundEvent.target_json["to_user_id"].as_string() == sender,
+    ).limit(1)
+
+
+def _explicit_batch_open(db, session):
+    """只回看本会话的批次指令，打包后新上传恢复普通收件回执。"""
+    texts = db.exec(select(Message.content).where(
+        Message.tenant_id == session.tenant_id, Message.session_id == session.id,
+        Message.role == "user", Message.created_at >= utc_now() - timedelta(hours=24),
+    ).order_by(Message.created_at.desc(), Message.id.desc()).limit(100))
+    for text in texts:
+        if _is_pack_request(text.strip()):
+            return False
+        if text.strip().startswith(BATCH_START):
+            return True
+    return False
+
+
+def _take_pending_receipt(db, session):
+    """仅合并尚未领取的回执，已在发送中的记录仍由投递线程负责。"""
+    pending = db.exec(select(ChannelDelivery).where(
+        ChannelDelivery.binding_id == session.channel_binding_id,
+        ChannelDelivery.session_id == session.id,
+        ChannelDelivery.kind == RECEIPT_KIND, ChannelDelivery.status == "pending",
+    )).first()
+    if not pending:
+        return {}
+    target = pending.target_json
+    removed = db.exec(delete(ChannelDelivery).where(
+        ChannelDelivery.id == pending.id, ChannelDelivery.status == "pending",
+    ))
+    return target if removed.rowcount else {}
+
+
+def stage_finance_upload(db, session, event, inbound, attachments):
+    """纯附件只留原件与消息，返回 True 时本次无需模型、思考流或业务委托。"""
+    if inbound.text.strip() or not inbound.attachments:
+        # 用户已发下一条文字，后续由正式答复接管，避免又发“请整理”。
+        if _take_pending_receipt(db, session):
+            db.commit()
+        return False
+
+    # 同一消息内的重复文件也要保留各自的暂存 ID，打包重读时才按摘要去重。
+    by_id = {part.id: part for part in attachments}
+    valid, failed = [], []
+    for index, descriptor in enumerate(inbound.attachments, 1):
+        key = channel_attachment_cache_id(
+            tenant_id=session.tenant_id, user_id=session.user_id,
+            binding_id=event.binding_id, event_id=event.event_id, index=index,
+        )
+        part = by_id.get(key)
+        if part and _verified_parts(session, [part])[0]:
+            valid.append(part)
+        else:
+            # 只在原私聊展示短文件名，不回显下载地址和渠道凭据。
+            name = " ".join((descriptor.filename or "").split())[:48]
+            failed.append(name if name and "://" not in name else f"第 {index} 个附件")
+    _record_receipt(db, event, valid, len(failed))
+    explicit = _explicit_batch_open(db, session)
+    previous = _take_pending_receipt(db, session)
+    now = utc_now()
+    session.updated_at = now
+    db.add(Message(
+        tenant_id=session.tenant_id, session_id=session.id, role="user",
+        content="上传报销材料", created_at=now,
+        metadata_json={
+            "client_turn_id": event.event_id,
+            "finance_upload": True,
+            "attachments": [
+                part.model_dump(exclude={"data_url", "text", "preview"}) for part in valid
+            ],
+        },
+    ))
+    count = previous.get("received_count", 0) + len(valid)
+    missing = previous.get("missing_count", 0) + len(failed)
+    if explicit and not missing:
+        return True
+    names = (previous.get("missing_names", []) + failed)[:5]
+    text = f"已收到 {count} 份材料。"
+    if missing:
+        suffix = "等文件" if missing > len(names) else ""
+        text += f"有 {missing} 份未能读取，请补传{'、'.join(names)}{suffix}。"
+    else:
+        text += "可继续补充，或发送「整理报销材料」。"
+    db.add(ChannelDelivery(
+        tenant_id=session.tenant_id, binding_id=event.binding_id, session_id=session.id,
+        kind=RECEIPT_KIND, status="pending", text=text,
+        target_json={**event.target_json, "source_event": event.event_id,
+                     "received_count": count, "missing_count": missing, "missing_names": names},
+        idempotency_key=f"finance-receipt:{event.id}",
+        created_at=now, updated_at=now, next_attempt_at=now + _RECEIPT_DELAY,
+    ))
+    return True
 
 
 def _recent_uploads(
@@ -129,14 +235,29 @@ def _record_receipt(db, event, parts, missing):
 
 def collect_batch(
     db, session, text, current, *, inbound_event: ChannelInboundEvent | None = None,
+    finance_private: bool = False,
 ):
     """挂载本批暂存文件，或让整理回合使用当前任务沙箱已有的原件。"""
     payload = (inbound_event.payload_json or {}) if inbound_event is not None else {}
     declared = len((payload.get("inbound") or {}).get("attachments") or ())
     missing = max(0, declared - len(current))
     if not _is_pack_request(text):
-        parts, invalid = _verified_parts(session, current) if declared else (current, 0)
-        _record_receipt(db, inbound_event, parts if declared else [], missing + invalid)
+        follow_up = finance_private and not declared and not current and not text.startswith(BATCH_START)
+        if follow_up:
+            # 先传票据、再单独提问或确认补件时，原件尚未进入任务沙箱。
+            # 只带上紧邻本轮、尚未回答的连续上传，不能跨越其他用户指令。
+            recent = []
+            for row in db.exec(select(Message).where(
+                Message.tenant_id == session.tenant_id, Message.session_id == session.id,
+                Message.role == "user", Message.created_at >= utc_now() - timedelta(hours=24),
+            ).order_by(Message.created_at.desc(), Message.id.desc()).limit(100)):
+                if not (row.metadata_json or {}).get("finance_upload"):
+                    break
+                recent.append(row)
+            current, missing = _recent_uploads(db, session, recent, started=False)
+        verify = declared or follow_up
+        parts, invalid = _verified_parts(session, current) if verify else (current, 0)
+        _record_receipt(db, inbound_event, parts if verify else [], missing + invalid)
         if missing or invalid:
             return parts, "本轮有附件未能读取。请说明缺口，提示补传，避免声称文件已收齐。"
         if text.startswith(BATCH_START):
@@ -144,7 +265,7 @@ def collect_batch(
                 "用户刚开始一个新的报销材料批次。请确认可以分条发图片和文件，"
                 "收齐后发送「打包本批报销材料」。当前只收集材料，不生成文件或发起申报。"
             )
-        return current, None
+        return parts if follow_up else current, None
     implicit = not text.startswith(BATCH_PACK)
     rows = db.exec(select(Message).where(
         Message.tenant_id == session.tenant_id, Message.session_id == session.id,

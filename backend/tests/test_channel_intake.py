@@ -1,6 +1,7 @@
 import os
 import threading
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,11 @@ from sqlmodel import Session, SQLModel, create_engine, select
 import app.channels.service_intake as intake_module
 import app.core.agent_loop as agent_loop_module
 from app.channels.adapters.base import ChannelInbound, ChannelInboundAttachment
-from app.channels.service_identity import channel_username
+from app.channels.service_identity import (
+    channel_username,
+    external_account_key,
+    external_account_scope,
+)
 from app.channels.service_intake import (
     _message_text,
     _session_lock,
@@ -196,6 +201,198 @@ def test_inbound_runs_turn_and_marks_done() -> None:
         # 渠道用户已开通并映射
         user = db.get(User, chat_session.user_id)
         assert user.username.startswith("wechat_user_ab12cd34")
+
+
+@pytest.fixture
+def finance_chat(tmp_path, monkeypatch):
+    """真实企微收件箱、附件暂存和投递队列，仅替代远端下载、模型和企微发送。"""
+    from app.channels.service_wecom_inbox import stage_wecom_inbound
+
+    monkeypatch.setattr("app.paths.user_data_dir", lambda: tmp_path)
+    engine = _test_engine()
+    config = {"bot_id": "bot"}
+    binding = _load_binding(engine, _seed_binding(
+        engine, channel="wecom", agent_id="agent_f2828efc2a2a476d", config_json=config,
+        external_account_key=external_account_key("wecom", config),
+    ))
+    sent = []
+
+    def download(binding, descriptor, **kwargs):
+        return b"" if descriptor.media_id == "bad" else descriptor.media_id.encode()
+
+    def deliver(binding, target, text, **kwargs):
+        sent.append((target["to_user_id"], text))
+
+    adapter = SimpleNamespace(download_media=download, send=deliver)
+    monkeypatch.setattr("app.channels.adapters.base.get_channel_adapter", lambda _: adapter)
+    monkeypatch.setattr("app.channels.adapters.get_channel_adapter", lambda _: adapter)
+    monkeypatch.setattr(intake_module, "get_channel_adapter", lambda _: adapter)
+
+    def send(event_id, text="", files=(), sender="alice", group=False, stage_only=False):
+        inbound = ChannelInbound(
+            channel="wecom", event_id=event_id, from_user_id=sender, to_user_id="bot",
+            session_id=sender, group_id="room" if group else "", context_token=sender,
+            text=text, is_group=group, raw={}, attachments=[
+                ChannelInboundAttachment(media_id=name, kind="file", filename=f"{name}.txt")
+                for name in files
+            ],
+        )
+        result = stage_wecom_inbound(
+            db_engine=engine, binding_id=binding.id, expected_revision=binding.config_revision,
+            account_scope=external_account_scope(None, binding), inbound=inbound,
+        )
+        if not stage_only and result.event_pk:
+            intake_module.process_staged_inbound(result.event_pk, db_engine=engine)
+        return result.event_pk
+
+    return SimpleNamespace(engine=engine, send=send, binding=binding, sent=sent)
+
+
+def test_finance_uploads_wait_for_one_receipt_and_pack_once(finance_chat):
+    chat = finance_chat
+    for i in range(5):
+        chat.send(f"file-{i}", files=[str(i)])
+    chat.send("file-4", files=["4"])  # 同一企微事件重放
+    assert RecordingAgentLoop.calls == []
+    assert TypingRecorder.calls == []
+    with Session(chat.engine) as db:
+        assert len(db.exec(select(Message)).all()) == 5
+        assert all(row.status == "done" for row in db.exec(select(ChannelInboundEvent)))
+        receipt = db.exec(select(ChannelDelivery)).one()
+        assert "5 份" in receipt.text
+        assert receipt.next_attempt_at >= receipt.updated_at + timedelta(seconds=10)
+
+    chat.send("pack", "整理报销材料")
+    request, = RecordingAgentLoop.calls
+    assert [part.filename for part in request.attachments] == [f"{i}.txt" for i in range(5)]
+    with Session(chat.engine) as db:
+        assert not db.exec(select(ChannelDelivery).where(ChannelDelivery.status == "pending")).all()
+
+
+def test_finance_delivers_once_after_quiet_period_per_sender(finance_chat, monkeypatch):
+    from app.channels import service_outbox as outbox
+    from app.channels import wecom_reimbursement as reimbursement
+
+    chat = finance_chat
+    now = utc_now()
+    monkeypatch.setattr(outbox, "utc_now", lambda: now)
+    monkeypatch.setattr(reimbursement, "utc_now", lambda: now)
+    chat.send("a", files=["1"])
+    chat.send("other", sender="bob", files=["2"])
+    now += timedelta(seconds=9)
+    chat.send("b", files=["3", "4"])
+    with Session(chat.engine) as db:
+        assert outbox._deliver_due(db) == 0
+        now += timedelta(seconds=1)
+        assert outbox._deliver_due(db) == 1
+        assert chat.sent[0][0] == "bob" and "1 份" in chat.sent[0][1]
+        now += timedelta(seconds=9)
+        assert outbox._deliver_due(db) == 1
+        assert chat.sent[1][0] == "alice" and "3 份" in chat.sent[1][1]
+        assert outbox._deliver_due(db) == 0
+    assert len(chat.sent) == 2
+
+
+def test_finance_queued_pack_cannot_overtake_upload(finance_chat, monkeypatch):
+    from app.channels import service_outbox as outbox
+
+    chat = finance_chat
+    chat.send("a", files=["first"])
+    upload = chat.send("b", files=["second"], stage_only=True)
+    pack = chat.send("pack", "整理报销材料", stage_only=True)
+    intake_module.process_staged_inbound(pack, db_engine=chat.engine)
+    assert RecordingAgentLoop.calls == []
+    later = utc_now() + timedelta(seconds=15)
+    monkeypatch.setattr(outbox, "utc_now", lambda: later)
+    with Session(chat.engine) as db:
+        outbox._deliver_due(db)
+        assert chat.sent == []
+        assert db.get(ChannelInboundEvent, pack).status == "received"
+    intake_module.process_staged_inbound(upload, db_engine=chat.engine)
+    monkeypatch.setattr(intake_module, "utc_now", lambda: later)
+    intake_module.process_staged_inbound(pack, db_engine=chat.engine)
+    request, = RecordingAgentLoop.calls
+    assert len(request.attachments) == 2
+    with Session(chat.engine) as db:
+        assert not db.exec(select(ChannelDelivery)).all()
+
+
+def test_finance_explicit_batch_stays_silent_until_packed(finance_chat):
+    chat = finance_chat
+    chat.send("start", "开始收集报销材料")
+    chat.send("a", files=["invoice"])
+    chat.send("note", "这笔算本月")
+    chat.send("b", files=["payment"])
+    with Session(chat.engine) as db:
+        assert db.exec(select(ChannelDelivery)).all() == []
+    chat.send("end", "打包本批报销材料")
+    assert [r.client_turn_id for r in RecordingAgentLoop.calls] == ["start", "note", "end"]
+    assert len(RecordingAgentLoop.calls[-1].attachments) == 2
+    chat.send("new", files=["extra"])
+    with Session(chat.engine) as db:
+        assert "1 份" in db.exec(select(ChannelDelivery)).one().text
+
+
+def test_finance_missing_original_is_reported_and_blocks_pack(finance_chat):
+    chat = finance_chat
+    chat.send("a", files=["good", "bad"])
+    chat.send("b", files=["extra"])
+    with Session(chat.engine) as db:
+        receipt = db.exec(select(ChannelDelivery)).one()
+        assert "bad.txt" in receipt.text and "补传" in receipt.text
+    chat.send("pack", "整理报销材料")
+    request, = RecordingAgentLoop.calls
+    assert "停止生成" in request.context_injection
+    assert len(request.attachments) == 2
+
+
+def test_finance_question_and_group_keep_normal_turns(finance_chat):
+    chat = finance_chat
+    chat.send("q", "这张票是哪天的？", files=["invoice"])
+    chat.send("group", files=["image"], group=True)
+    question, group = RecordingAgentLoop.calls
+    assert question.message == "这张票是哪天的？" and len(question.attachments) == 1
+    assert "一句话概括" in group.message
+
+
+def test_finance_follow_up_sees_only_unanswered_uploads(finance_chat):
+    chat = finance_chat
+    chat.send("a", files=["bill", "bill"])
+    chat.send("q", "这张票的金额是多少？")
+    chat.send("another", "我有其他问题")
+    question, another = RecordingAgentLoop.calls
+    assert [part.filename for part in question.attachments] == ["bill.txt"]
+    assert another.attachments == []
+    with Session(chat.engine) as db:
+        assert not db.exec(select(ChannelDelivery)).all()
+
+
+def test_finance_receipt_rechecks_binding_before_delivery(finance_chat, monkeypatch):
+    from app.channels import service_outbox as outbox
+
+    chat = finance_chat
+    chat.send("a", files=["invoice"])
+    later = utc_now() + timedelta(seconds=11)
+    monkeypatch.setattr(outbox, "utc_now", lambda: later)
+    with Session(chat.engine) as db:
+        binding = db.get(ChannelBinding, chat.binding.id)
+        binding.config_revision += 1
+        db.commit()
+        assert outbox._deliver_due(db) == 1
+        assert db.exec(select(ChannelDelivery)).one().status == "failed"
+        assert chat.sent == []
+
+
+def test_other_wecom_agent_still_summarizes_attachments(finance_chat):
+    chat = finance_chat
+    with Session(chat.engine) as db:
+        binding = db.get(ChannelBinding, chat.binding.id)
+        binding.agent_id = "agent_1"
+        db.commit()
+    chat.send("a", files=["invoice"])
+    request, = RecordingAgentLoop.calls
+    assert request.message == "请读取并用一句话概括。"
+    assert len(request.attachments) == 1
 
 
 def test_event_id_replay_is_idempotent() -> None:

@@ -13,7 +13,7 @@ from sqlmodel import Session, select
 from app.channels.adapters.base import channel_reaction_token
 from app.channels.service_durable_inbox import reaction_target
 from app.channels.service_identity import external_account_scope
-from app.channels.wecom_reimbursement import FILES_KIND
+from app.channels.wecom_reimbursement import FILES_KIND, RECEIPT_KIND, pending_private_events
 from app.config import get_settings
 from app.db import engine
 from app.db.models import (
@@ -330,7 +330,15 @@ def _claim_delivery(
     if reaction_lane:
         claim = claim.where(ChannelDelivery.kind.in_(_REACTION_KINDS))
     else:
-        claim = claim.where(ChannelDelivery.kind.notin_(_REACTION_KINDS))
+        # 同一私聊还有消息在途时保留可合并的 pending 回执，不消耗发送重试次数。
+        # 与领取放在同一条 SQL，避免大文件下载中途把旧回执改成 sending。
+        waiting = pending_private_events(
+            ChannelDelivery.binding_id, ChannelDelivery.target_json["to_user_id"].as_string(),
+        ).correlate(ChannelDelivery).exists()
+        claim = claim.where(
+            ChannelDelivery.kind.notin_(_REACTION_KINDS),
+            or_(ChannelDelivery.kind != RECEIPT_KIND, ~waiting),
+        )
     result = db.exec(claim)
     db.commit()
     if result.rowcount != 1:
@@ -534,7 +542,7 @@ def _deliver_one_locked(db: Session, delivery: ChannelDelivery) -> None:
             last_error="remote_state_unknown",
         )
         return
-    if delivery.kind in {"reply", FILES_KIND}:
+    if delivery.kind in {"reply", FILES_KIND, RECEIPT_KIND}:
         chat_session = db.get(ChatSession, delivery.session_id)
         invalid_session = (
             not chat_session
@@ -552,6 +560,15 @@ def _deliver_one_locked(db: Session, delivery: ChannelDelivery) -> None:
                 status="failed",
                 last_error="渠道会话与绑定账号不一致",
             )
+            return
+    if delivery.kind == RECEIPT_KIND:
+        from app.channels.wecom_reimbursement import _private_origin
+
+        # 延时期间可能重绑账号，投递前用来源事件重新核对私聊接收人。
+        recipient = delivery.target_json.get("to_user_id")
+        origin = _private_origin(db, binding, chat_session, delivery.target_json.get("source_event"))
+        if not origin or origin[1] != recipient:
+            _finish_delivery_claim(db, delivery, status="failed", last_error="收件回执身份已变化")
             return
     try:
         adapter = get_channel_adapter(binding.channel)
