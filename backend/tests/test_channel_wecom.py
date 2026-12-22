@@ -517,6 +517,130 @@ def test_wecom_durable_event_survives_secret_rotation() -> None:
         assert db.get(ChannelInboundEvent, staged.event_pk).status == "done"
 
 
+@pytest.mark.parametrize("phase", ["claim", "finalize"])
+def test_wecom_worker_waits_for_sqlite_writer(tmp_path, monkeypatch, phase) -> None:
+    """独立连接持有 WAL 写锁超过回调超时，领取和收尾都应成功且只执行一次。"""
+    import sqlite3
+
+    from app.channels.adapters.wecom import _StreamState
+    from app.core.harness_turn_store import HarnessTurnStore
+    from app.db.models import HarnessTurnRecord
+    from app.session.session_schema import ChatTurnResponse, SessionPublic
+
+    path = tmp_path / "wecom.db"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 5})
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+    SQLModel.metadata.create_all(engine)
+    binding_id = _seed_wecom_binding(engine, identity_scope_key="corpA")
+    manager = WeComStreamManager(db_engine=engine)
+    with manager._intake_engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == 250
+    staged = stage_wecom_inbound(
+        db_engine=manager._intake_engine,
+        binding_id=binding_id,
+        expected_revision=0,
+        account_scope="corpA",
+        inbound=normalize_wecom_frame(_text_frame(), account_scope="corpA"),
+    )
+    assert staged.disposition is StageDisposition.STAGED
+
+    writer = sqlite3.connect(path, check_same_thread=False)
+    release = threading.Timer(0.65, writer.rollback)
+
+    def hold_write_lock():
+        writer.execute("BEGIN IMMEDIATE")
+        release.start()
+
+    class ReceiptLoop(RecordingAgentLoop):
+        def handle_turn(self, request):
+            super().handle_turn(request)
+            session = self.db.get(ChatSession, request.session_id)
+            store = HarnessTurnStore(self.db)
+            receipt = store.claim(session, request).record
+            if phase == "finalize":
+                hold_write_lock()
+            store.begin_completion(receipt)
+            store.complete(receipt, ChatTurnResponse(
+                reply="ok",
+                session_id=session.id,
+                session_state=SessionPublic(session_id=session.id, tenant_id=session.tenant_id),
+            ))
+
+    monkeypatch.setattr(agent_loop_module, "AgentLoop", ReceiptLoop)
+    state = _StreamState()
+    state.queue.put(staged.event_pk)
+    state.queue.put(None)
+    try:
+        if phase == "claim":
+            hold_write_lock()
+        manager._run_worker(binding_id, state)
+        with Session(engine) as db:
+            event = db.get(ChannelInboundEvent, staged.event_pk)
+            assert event.status == "done", event.error
+            assert db.exec(select(HarnessTurnRecord)).one().status == "completed"
+        assert len(RecordingAgentLoop.calls) == 1
+    finally:
+        if release.ident is not None:
+            release.join()
+        writer.close()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("same_conversation", [True, False])
+def test_wecom_retry_stops_after_failed_turn(monkeypatch, same_conversation) -> None:
+    """已失败的轮次不能用原消息再次执行，避免后台重复开流和写入。"""
+    from app.core.harness_turn_store import HarnessTurnStore
+
+    engine = _test_engine()
+    binding_id = _seed_wecom_binding(engine, identity_scope_key="corpA")
+    staged = stage_wecom_inbound(
+        db_engine=engine,
+        binding_id=binding_id,
+        expected_revision=0,
+        account_scope="corpA",
+        inbound=normalize_wecom_frame(_text_frame(), account_scope="corpA"),
+    )
+
+    class ConflictLoop(RecordingAgentLoop):
+        def handle_turn(self, request):
+            super().handle_turn(request)
+            session = self.db.get(ChatSession, request.session_id)
+            store = HarnessTurnStore(self.db)
+            if not same_conversation:
+                # 其他会话即使有同名失败回执，也不能阻断本会话忙碌后的正常消费。
+                if len(self.calls) == 2:
+                    return {"reply": "ok"}
+                session = ChatSession(
+                    id="another-session",
+                    tenant_id=session.tenant_id,
+                    channel=session.channel,
+                    channel_binding_id=session.channel_binding_id,
+                    external_conv_id="another-conversation",
+                )
+                self.db.add(session)
+                self.db.commit()
+            receipt = store.claim(session, request).record
+            store.finish_with_error(receipt, status="failed", code="INTERRUPTED", message="error")
+            return {"runtime_error_code": "HARNESS_TURN_CONFLICT", "reply": "busy"}
+
+    monkeypatch.setattr(agent_loop_module, "AgentLoop", ConflictLoop)
+    assert not intake_module.process_staged_inbound(staged.event_pk, db_engine=engine)
+    with Session(engine) as db:
+        event = db.get(ChannelInboundEvent, staged.event_pk)
+        assert event.status == "received"
+        event.processor_lease_expires_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+
+    intake_module.run_staged_inbound_daemon(once=True, db_engine=engine)
+    with Session(engine) as db:
+        event = db.get(ChannelInboundEvent, staged.event_pk)
+        assert event.status == ("failed" if same_conversation else "done")
+        assert event.processor_run_id is None
+        assert event.error == ("harness_turn_failed" if same_conversation else None)
+    assert len(RecordingAgentLoop.calls) == (1 if same_conversation else 2)
+
+
 def test_wecom_stale_processing_event_is_recovered() -> None:
     engine = _test_engine()
     binding_id = _seed_wecom_binding(

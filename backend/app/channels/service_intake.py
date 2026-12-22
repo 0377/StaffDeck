@@ -47,6 +47,7 @@ from app.db.models import (
     ChannelIdentity,
     ChannelInboundEvent,
     ChatSession,
+    HarnessTurnRecord,
     HumanHandoffRequest,
     MemoryRecord,
     Message,
@@ -1962,6 +1963,25 @@ def _process_claimed_staged_inbound(event_pk: str, *, db_engine=None) -> bool:
             db.add(event)
             db.commit()
             return False
+        if event.channel == "wecom" and event.error:
+            # 忙碌退回后，原轮次可能已被恢复任务判为失败。相同消息不能再执行，
+            # 在重新开流前按渠道、外部会话和消息核对，避免无限重试及重复通知。
+            failed_turn = db.exec(
+                select(HarnessTurnRecord.id)
+                .join(ChatSession, ChatSession.id == HarnessTurnRecord.session_id)
+                .where(
+                    ChatSession.tenant_id == binding.tenant_id,
+                    ChatSession.channel == binding.channel,
+                    ChatSession.channel_binding_id == binding.id,
+                    ChatSession.external_conv_id == inbound.external_conv_id,
+                    HarnessTurnRecord.tenant_id == binding.tenant_id,
+                    HarnessTurnRecord.client_turn_id == event.event_id,
+                    HarnessTurnRecord.status == "failed",
+                )
+            ).first()
+            if failed_turn is not None:
+                _finish_owned_inbound(db, event_pk, status="failed", error="harness_turn_failed")
+                return False
         _stage_received_reaction(db, binding, event)
         db.commit()
         db.refresh(binding)

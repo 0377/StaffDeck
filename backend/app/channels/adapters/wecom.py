@@ -1015,7 +1015,9 @@ class WeComStreamManager:
                 if item is None:
                     return
                 try:
-                    process_staged_inbound(item, db_engine=self._intake_engine)
+                    # 250ms 短超时仅供 WS 回调落收件箱，失败时回调仍持有原帧可重试。
+                    # 独立工作线程使用常规连接等待写锁，避免工具执行后因收尾超时重跑整轮。
+                    process_staged_inbound(item, db_engine=self._engine)
                 except Exception:
                     logger.exception("企微入站消息处理失败 binding=%s", binding_id)
         finally:
