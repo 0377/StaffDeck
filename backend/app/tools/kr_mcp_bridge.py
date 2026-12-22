@@ -32,6 +32,8 @@ class BridgeError(RuntimeError):
 
 # 中台错误只经过有限的公开分类，原始文本可能含内部 URL、身份或单据数据。
 _PUBLIC_TOOL_ERRORS = {
+    "LEDGER_FILE_INVALID": ("KR_MCP_LEDGER_FILE_INVALID", "未导入。请核对报销月份、工作表格式、项目编号和金额，再上传不超过 5 MB 的 Excel。"),
+    "LEDGER_CHANGED": ("KR_MCP_LEDGER_CHANGED", "报销文件或月表版本已变化，请查询当前月份并重新预览。"),
     "PERMISSION_DENIED": ("KR_MCP_PERMISSION_DENIED", "当前账号没有此操作权限，请联系管理员核对角色和数据范围。"),
     "TOOL_PERMISSION_DENIED": ("KR_MCP_TOOL_PERMISSION_DENIED", "当前工具集未授权执行此操作，请联系管理员核对工具授权。"),
     "AUTHORIZATION_INVALID": ("KR_MCP_AUTHORIZATION_INVALID", "工具授权无效或已过期，请从企业微信重新发起请求。"),
@@ -55,6 +57,11 @@ _PUBLIC_TOOL_ERRORS = {
     "SOURCING_NOT_CONFIGURED": ("KR_MCP_SOURCING_NOT_CONFIGURED", "公开寻源服务尚未配置，可以先手工登记已核实的报价。"),
 }
 _LEGACY_TOOL_ERROR_TYPES = {
+    # 不回显包含工作表名、单元格内容或人员信息的原始错误。
+    "1030065001": "LEDGER_FILE_INVALID",
+    "1030065002": "LEDGER_FILE_INVALID",
+    "1030065003": "LEDGER_CHANGED",
+    "1030065004": "LEDGER_CHANGED",
     "400": "INVALID_ARGUMENTS",
     "401": "AUTHORIZATION_INVALID",
     "403": "PERMISSION_DENIED",
@@ -214,7 +221,8 @@ def confirmed_write_rejection(error):
         return False
     code = content.get("code")
     reason = _LEGACY_TOOL_ERROR_TYPES.get(str(code)) if type(code) in (str, int) else None
-    return reason in {"VERSION_CONFLICT", "SUPPLIER_REFERENCED", "SUBMISSION_INVALID"}
+    return reason in {"VERSION_CONFLICT", "SUPPLIER_REFERENCED", "SUBMISSION_INVALID",
+                      "LEDGER_FILE_INVALID", "LEDGER_CHANGED"}
 
 
 def receipt_metadata(meta, *, protected, tool, data):
@@ -326,6 +334,9 @@ def prepare_ingress(db, binding, event, session, actor, inbound):
         "inboundEventId": event.id, "clientTurnId": inbound.event_id,
         "namespace": runtime_services(db).namespace,
     }
+    # 记录附件边界，下载失败或混发时不能误取之前的工作簿。
+    if stored.get("is_group") is False and stored.get("attachments"):
+        db.info[ORIGIN_KEY]["ledgerAttachment"] = len(stored["attachments"])
 
 
 def stamp_user_message(db, request, message):
@@ -342,6 +353,14 @@ def stamp_user_message(db, request, message):
     )):
         _deny()
     origin = {**origin, "userMessageId": message.id}
+    attachments = getattr(request, "attachments", None) or []
+    if origin.get("ledgerAttachment") == 1 and len(attachments) == 1:
+        item = attachments[0]
+        if (item.filename.lower().endswith((".xls", ".xlsx")) and item.sha256
+                and 0 < item.size <= 5 * 1024 * 1024):
+            origin["ledgerFile"] = {key: getattr(item, key) for key in (
+                "id", "filename", "content_type", "size", "sha256"
+            )}
     message.metadata_json = {**(message.metadata_json or {}), ORIGIN_KEY: {"origin": origin, "proof": _proof(config, origin)}}
     db.add(message)
 
@@ -457,6 +476,95 @@ def logistics_origin(event, origin, source_tool):
     return result
 
 
+def ledger_origin(event, tool):
+    """报销台账仅允许企微私聊。确认动作与整条真人回复一致，不接受引文、附件或模型参数。"""
+    if tool not in {
+        "reimbursement_page", "reimbursement_preview", "reimbursement_import",
+        "reimbursement_delete_preview", "reimbursement_delete",
+    }:
+        return {}
+    inbound = (event.payload_json or {}).get("inbound") or {}
+    if inbound.get("is_group") is not False:
+        _deny("请在企业微信私聊中办理报销台账。")
+    proof = {"tool": tool}
+    action = {"reimbursement_import": "导入", "reimbursement_delete": "删除"}.get(tool)
+    if action:
+        match = re.fullmatch("确认" + action + r"[ \t]+([A-Fa-f0-9]{10})", (inbound.get("text") or "").strip())
+        if not match or inbound.get("attachments"):
+            raise BridgeError(*_PUBLIC_TOOL_ERRORS["CONFIRMATION_REQUIRED"])
+        proof["code"] = match[1].upper()
+    return {"privateWecomChat": True, "ledgerOrigin": proof}
+
+
+def _ledger_file_origin(config, origin, previous):
+    """只接受同一人同一绑定的连续受信消息。遇到其他附件或未签名消息，不回退到更早的文件。"""
+    if origin.get("ledgerAttachment"):
+        return origin.get("ledgerFile")
+    for row in previous:
+        envelope = (row.metadata_json or {}).get(ORIGIN_KEY) or {}
+        source = envelope.get("origin")
+        if not isinstance(source, dict) or source.get("userMessageId") != row.id:
+            return None
+        if not hmac.compare_digest(_proof(config, source), envelope.get("proof") or ""):
+            return None
+        if any(source.get(key) != origin.get(key) for key in (
+            "tenantId", "actorId", "agentId", "sessionId", "bindingId", "bindingRevision",
+            "accountKey", "accountScope", "identityId", "externalUserId", "corpId", "namespace",
+        )):
+            return None
+        if source.get("ledgerAttachment"):
+            return source.get("ledgerFile")
+    return None
+
+
+def _ledger_upload(db, config, origin, message, tool):
+    """文件和月份可分开发送。确认轮按同一受信文件重新传输，KR 另验预览中的来源和摘要。"""
+    from datetime import timedelta
+    from sqlmodel import select
+    from app.db.models import Message
+    from app.session.attachment_store import read_staged_chat_attachment
+    from app.session.session_schema import ChatAttachmentRead
+
+    previous = db.exec(select(Message).where(
+        Message.session_id == message.session_id, Message.tenant_id == message.tenant_id,
+        Message.role == "user", Message.created_at < message.created_at,
+        Message.created_at >= message.created_at - timedelta(minutes=15),
+    ).order_by(Message.created_at.desc(), Message.id.desc()).limit(
+        2 if tool == "reimbursement_import" else 1
+    ))
+    data = _ledger_file_origin(config, origin, previous)
+    if not data:
+        _deny("请在当前私聊中重新发送一份不超过 5 MB 的 xls 或 xlsx 报销月表。")
+    attachment = ChatAttachmentRead.model_validate(data)
+    content = read_staged_chat_attachment(
+        attachment, tenant_id=message.tenant_id, user_id=origin["actorId"]
+    )
+    if not content or len(content) != attachment.size or len(content) > 5 * 1024 * 1024:
+        _deny("报销原表已失效或内容不一致，请重新发送文件并预览。")
+    return {key: data[key] for key in ("id", "filename", "size", "sha256")}, content
+
+
+def _stage_ledger(config, token, tool, content, timeout_seconds):
+    """同源独立二进制通道，失败不进入 MCP 执行。禁止外部地址、重定向和响应正文回显。"""
+    import httpx
+
+    url = config["contextUrl"].rsplit("/", 1)[0] + "/transfer/reimbursement"
+    try:
+        with httpx.Client(timeout=min(20.0, timeout_seconds), follow_redirects=False, trust_env=False) as client:
+            response = client.post(url, headers={"Authorization": "Bearer " + token},
+                data={"tool": tool}, files={"file": ("ledger", content, "application/octet-stream")})
+        result = response.json() if response.status_code == 200 else {}
+        if result.get("code") == 403 or response.status_code == 403:
+            raise BridgeError(*_PUBLIC_TOOL_ERRORS["PERMISSION_DENIED"])
+        if result.get("code") == 0 and result.get("data") is True:
+            return
+    except BridgeError:
+        raise
+    except Exception:
+        raise BridgeError("KR_LEDGER_STAGE_FAILED", "报销原表传输失败，未导入，请重新预览。") from None
+    raise BridgeError("KR_LEDGER_STAGE_FAILED", "暂存报销原表失败，未导入，请检查附件与导入授权。")
+
+
 def delegated_config(db, tool, connection, ctx, invocation_id, timeout_seconds):
     """只替换本次调用的 Authorization；发现凭据和共享 MCPServer 配置保持原样。"""
     config = load_config()
@@ -496,13 +604,20 @@ def delegated_config(db, tool, connection, ctx, invocation_id, timeout_seconds):
         tool_config = tool.config_json or {}
         source_name = str(tool_config.get("tool") or tool_config.get("tool_name") or "").strip()
         logistics = logistics_origin(event, origin, source_name)
+        logistics.update(ledger_origin(event, source_name))
     event_key = "sd_" + hashlib.sha256((origin["inboundEventId"] + "\n" + ctx.run_id + "\n" + invocation_id).encode()).hexdigest()
     body = {"clientId": config["clientId"], "corpId": origin["corpId"],
         "externalUserId": origin["externalUserId"], "bindingId": origin["bindingId"],
         "agentId": ctx.agent_id, "eventId": event_key, "sessionId": ctx.session_id,
         "runId": ctx.run_id, "inboundEventId": origin["inboundEventId"],
         "userMessageId": message.id, "files": [], **logistics}
+    content = None
+    if source_name in ("reimbursement_preview", "reimbursement_import"):
+        source, content = _ledger_upload(db, config, origin, message, source_name)
+        body["files"] = [source]
     token = request_grant(config, body, timeout_seconds)
+    if content is not None:
+        _stage_ledger(config, token, source_name, content, timeout_seconds)
     # 不向日志输出来源正文、发送人、签名或令牌；关联键足以回查两侧审计。
     LOG.info("KR_MCP_DELEGATED invocation=%s source=%s agent=%s", invocation_id, event_key, ctx.agent_id)
     headers = {k:v for k,v in (connection.get("headers") or {}).items() if k.lower() != "authorization"}
