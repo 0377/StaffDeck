@@ -1372,3 +1372,49 @@ def test_inbound_with_attachments_passes_them_to_request(monkeypatch) -> None:
     assert len(request.attachments) == 1
     assert request.attachments[0].filename == "img.jpg"
     assert request.attachments[0].sha256 == "abc"
+
+
+def test_wecom_busy_waits_for_lease_and_retries_once(finance_chat, monkeypatch):
+    """原轮次仍占用时，中断和排队提示均不得要求重发，轮询不得反复进入执行器。"""
+    from app.core.harness_session_lease import HarnessSessionLeaseStore
+
+    chat = finance_chat
+    attempts = []
+
+    class BusyLoop(RecordingAgentLoop):
+        def handle_turn(self, request):
+            attempts.append(request.client_turn_id)
+            if len(attempts) == 1:
+                session = self.db.get(ChatSession, request.session_id)
+                self.lease = HarnessSessionLeaseStore(self.db).acquire(session)
+                return {"runtime_error_code": "HARNESS_SESSION_BUSY", "reply": "请重新发送"}
+            return {"reply": "完成"}
+
+    monkeypatch.setattr(agent_loop_module, "AgentLoop", BusyLoop)
+    event_pk = chat.send("follow", "更正条件")
+    with Session(chat.engine) as db:
+        from app.db.models import HarnessSessionLeaseRecord
+
+        event = db.get(ChannelInboundEvent, event_pk)
+        lease = db.exec(select(HarnessSessionLeaseRecord)).one()
+        intake_module._stage_interrupted_notice(
+            db, chat.binding, lease.session_id, event.target_json, "prior"
+        )
+        event.processor_lease_expires_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+        notices = db.exec(select(ChannelDelivery)).all()
+        assert len(notices) == 2
+        assert all("无需重发" in item.text and "重新发送" not in item.text for item in notices)
+        assert any("已排队" in item.text for item in notices)
+
+    intake_module.process_staged_inbound(event_pk, db_engine=chat.engine)
+    assert attempts == ["follow"]
+    with Session(chat.engine) as db:
+        db.delete(db.exec(select(HarnessSessionLeaseRecord)).one())
+        event = db.get(ChannelInboundEvent, event_pk)
+        event.processor_lease_expires_at = utc_now() - timedelta(seconds=1)
+        db.commit()
+    intake_module.process_staged_inbound(event_pk, db_engine=chat.engine)
+    with Session(chat.engine) as db:
+        assert db.get(ChannelInboundEvent, event_pk).status == "done"
+    assert attempts == ["follow", "follow"]

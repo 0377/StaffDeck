@@ -324,8 +324,27 @@ def _artifact_key(frame, item):
     return frame, item.get("path"), item.get("sha256")
 
 
-def _artifact_pairs(metadata, stale=()):
-    """只接受本轮运行时发布的 outputs/ 下同名工作簿和 ZIP。"""
+def _delivery_request(binding, session, command):
+    """仅扩展财务私聊明确要求交付的回合，咨询、否定及指定他人收件不自动投递。"""
+    if binding.agent_id != FINANCE_AGENT_ID or session.agent_id != FINANCE_AGENT_ID:
+        return None
+    if re.search(r"不要|不必|不用|无需|别发|不发|禁止|暂不|如何|怎么|能否|是否|发给(?!我)|转发", command):
+        return None
+    if re.search(r"打包|材料包|压缩包|\bzip\b", command, re.I):
+        if re.search(r"报销|发票|凭证|票据|材料|xlsx", command, re.I) and re.search(
+            r"请.{0,12}打包|可以打包|直接打包|整理.{0,12}材料包|发给我|交付|发送|回传|文件卡片", command
+        ):
+            return "package"
+        return None
+    if re.search(r"台账|工作簿|xlsx|excel", command, re.I) and re.search(
+        r"发给我|发我|发到本.{0,3}聊|交付|回传|补发|重发|发送|发回来", command
+    ):
+        return "workbook"
+    return None
+
+
+def _artifact_pairs(metadata, stale=(), *, workbook=False):
+    """只接受 outputs/ 下同名正式包，单表请求只允许唯一的工作簿。"""
     frame_ids = metadata.get("task_frame_ids")
     if metadata.get("runtime_error_code") or not isinstance(frame_ids, list) or not frame_ids:
         return []
@@ -356,6 +375,9 @@ def _artifact_pairs(metadata, stale=()):
         if _artifact_key(frame, item) in stale:
             continue
         pairs.setdefault((frame, path.stem), {})[path.suffix.lower()] = {**item, "path": path.as_posix()}
+    if workbook:
+        books = [{".xlsx": pair[".xlsx"]} for pair in pairs.values() if ".xlsx" in pair]
+        return books if len(books) == 1 else []
     return [pair for pair in pairs.values() if pair.keys() == {".zip", ".xlsx"}]
 
 
@@ -410,7 +432,7 @@ def _completed_runs(db, session, turn_id, frames):
     ).order_by(HarnessRunRecord.created_at, HarnessRunRecord.id)).all()
 
 
-def _fresh_artifact_pairs(db, session, metadata, runs, previous_runs):
+def _fresh_artifact_pairs(db, session, metadata, runs, previous_runs, *, workbook=False):
     """检查点保留同一任务的旧产物，只有本轮生成或显式重新发布的文件可以组成正式包。"""
     stale = {
         _artifact_key(run.task_id, item)
@@ -443,7 +465,7 @@ def _fresh_artifact_pairs(db, session, metadata, runs, previous_runs):
         item for run in runs for item in (run.result_json or {}).get("artifacts") or ()
         if isinstance(item, dict) and item.get("task_frame_id") == run.task_id
     )
-    return _artifact_pairs({**metadata, "harness_artifacts": artifacts}, stale)
+    return _artifact_pairs({**metadata, "harness_artifacts": artifacts}, stale, workbook=workbook)
 
 
 def _resumed_originals(db, binding, session, origin, previous_runs):
@@ -545,10 +567,31 @@ def stage_files(db, binding, session, message, client_turn_id, reply_key):
     if not frames:
         return
     history = _prior_runs(db, session, user_message, frames)
-    pairs = _fresh_artifact_pairs(db, session, metadata, runs, history)
+    request = _delivery_request(binding, session, command)
+    # 已有打包任务的续办必须继续核销缺件，不凭“发给我”绕过原件校验。
+    if request == "package" and any(_is_pack_request(row.content.strip()) for _, row in history):
+        request = None
+    pairs = _fresh_artifact_pairs(db, session, metadata, runs, history, workbook=request == "workbook")
     if not pairs:
+        if request:
+            key = f"{reply_key}:file:unavailable"
+            if not db.exec(select(ChannelDelivery.id).where(ChannelDelivery.idempotency_key == key)).first():
+                db.add(ChannelDelivery(
+                    tenant_id=session.tenant_id, binding_id=binding.id, session_id=session.id,
+                    message_id=message.id, target_json=dict(event.target_json or {}), kind="reply",
+                    text="本轮未找到可投递的文件。请重新生成一份台账，或整理同名的工作簿和压缩包。",
+                    next_attempt_at=utc_now(), idempotency_key=key,
+                ))
         return
-    if not _is_pack_request(command):
+    if request == "workbook" and any(_is_pack_request(row.content.strip()) for _, row in history):
+        # 单表请求不顺带发送 ZIP，原打包任务若仍缺件则保持阻断。
+        for frame in frames.copy():
+            prior = [(run, row) for run, row in history if run.task_id == frame]
+            if any(_is_pack_request(row.content.strip()) for _, row in prior):
+                required = _resumed_originals(db, binding, session, origin, prior)
+                if required is None or required:
+                    frames.remove(frame)
+    if not request and not _is_pack_request(command):
         # 普通确认可以沿原任务续跑。此前缺件时同时验证补传回执与实际 ZIP。
         for frame in frames.copy():
             required = _resumed_originals(
@@ -561,7 +604,10 @@ def stage_files(db, binding, session, message, client_turn_id, reply_key):
     for pair in pairs:
         if pair[".xlsx"]["task_frame_id"] not in frames:
             continue
-        for item in (pair[".xlsx"], pair[".zip"]):
+        for extension in (".xlsx", ".zip"):
+            if extension not in pair:
+                continue
+            item = pair[extension]
             identity = hashlib.sha256((str(item["task_frame_id"]) + ":" + item["path"]).encode()).hexdigest()
             key = f"{reply_key}:file:{identity}"
             if db.exec(select(ChannelDelivery.id).where(ChannelDelivery.idempotency_key == key)).first():
@@ -617,7 +663,8 @@ def send_file(db, adapter, binding, session, delivery):
         raise FileDeliveryRejected("报销文件已不在本轮发布清单中")
     runs = _completed_runs(db, session, user_message.id, [target.get("frame")])
     history = _prior_runs(db, session, user_message, {run.task_id for run in runs}) if runs else []
-    pairs = _fresh_artifact_pairs(db, session, metadata, runs, history) if runs else []
+    workbook = _delivery_request(binding, session, user_message.content.strip()) == "workbook"
+    pairs = _fresh_artifact_pairs(db, session, metadata, runs, history, workbook=workbook) if runs else []
     item = next((a for pair in pairs for a in pair.values()
                  if (a["task_frame_id"], a["path"]) == (target.get("frame"), target.get("path"))), None)
     if item is None or (target.get("sha256") and target["sha256"] != item["sha256"]):

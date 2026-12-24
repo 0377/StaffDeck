@@ -1163,3 +1163,90 @@ def test_guarded_sop_stops_after_ambiguous_write_without_trying_a_second_tool(db
     assert db.exec(select(HarnessTaskFrameRecord)).one().status == "handoff"
     assert db.exec(select(HarnessInvocationRecord)).one().status == "outcome_unknown"
     assert "可能已执行" in response.reply
+
+
+def test_wecom_simulation_changes_context_for_planner_and_general_loop(db, fake_model, monkeypatch):
+    """前题已进入常驻 Node 会话。核对规划与执行的真实模型请求，不依赖模拟模型做算术。"""
+    from app.db.models import AgentEvent
+
+    model, base = fake_model
+    agent, user = _seed(db, base)
+    wire = []
+
+    def answer(body):
+        text = json.dumps(body["messages"], ensure_ascii=False)
+        # 长期记忆整理读取原始对话，仅核对实际规划和执行请求。
+        if "TurnPlanner" in text or "# 本次用户输入" in text:
+            wire.append(text)
+        if "TurnPlanner" in text and "output_contract" in text:
+            # 故意返回无关的旧意图，验证写入卡片与任务要求之前进行了校正。
+            return ScriptedModel.reply(model, body)
+        return [_chunk("ok", {"role": "assistant", "content": "已回答。"}), _chunk("ok", {}, "stop")]
+
+    monkeypatch.setattr(model, "reply", answer)
+    from app.db.models import ChannelBinding, ChatSession
+
+    # 渠道服务先创建企微会话，再将会话编号交给 AgentLoop。
+    session_id = "private-wecom"
+    db.add(ChannelBinding(id="bot", name="test", tenant_id=user.tenant_id, agent_id=agent.id,
+                          channel="wecom", status="active", external_account_key="account"))
+    db.add(ChatSession(id=session_id, tenant_id=user.tenant_id, channel="wecom",
+                       channel_binding_id="bot", channel_account_key="account",
+                       channel_target_json={"to_user_id": "sender"},
+                       user_id=user.id, agent_id=agent.id))
+    db.commit()
+    for index, text in enumerate([
+        "新模拟松林，不操作。两张各185元。",
+        "独立模拟梅林，不操作。两张各265元。",
+        "又收到第一张的同一份PDF，合计多少？",
+    ]):
+        wire.clear()
+        response = AgentLoop(db).handle_turn(ChatTurnRequest(
+            tenant_id=user.tenant_id, agent_id=agent.id, user_id=user.id,
+            channel="wecom", message=text, session_id=session_id, client_turn_id=f"sim-{index}",
+        ))
+        assert not response.runtime_error_code, response.reply
+        session_id = response.session_id
+    assert len(wire) >= 2
+    assert "265元" in wire[0] and "265元" in wire[-1]
+    assert all("松林" not in request and "185元" not in request for request in wire)
+    events = db.exec(select(AgentEvent).where(
+        AgentEvent.session_id == session_id, AgentEvent.event_type == "turn_plan_created",
+    ).order_by(AgentEvent.created_at)).all()
+    assert "梅林" in events[-1].payload_json["user_intent"]
+
+
+def test_wecom_model_quota_failure_is_not_an_unknown_submission(db, fake_model, monkeypatch):
+    """规划前上游拒绝请求时，回执应定位到额度，不能暗示提交已发生。"""
+    from types import SimpleNamespace
+
+    from app.db.models import ChannelBinding, ChatSession
+    from app.llm.protocol_drivers import ProtocolCallError
+    from staffdeck_harness.bridge.model_gateway import ModelGateway
+
+    _, base = fake_model
+    agent, user = _seed(db, base)
+    db.add(ChannelBinding(id="bot", name="test", tenant_id=user.tenant_id, agent_id=agent.id,
+                          channel="wecom", status="active", external_account_key="account"))
+    db.add(ChatSession(id="quota", tenant_id=user.tenant_id, channel="wecom",
+                       channel_binding_id="bot", channel_account_key="account",
+                       channel_target_json={"to_user_id": "sender"},
+                       user_id=user.id, agent_id=agent.id))
+    db.commit()
+
+    class OutOfQuota:
+        def stream(self, wire):
+            raise ProtocolCallError("MODEL_UPSTREAM_UNAVAILABLE", status_code=402,
+                                    provider_code="401008", provider_message="internal diagnostics")
+
+    monkeypatch.setattr(ModelGateway, "_default_client", staticmethod(lambda config: SimpleNamespace(
+        model="fake", base_url=base, driver=OutOfQuota(), api_protocol="openai_chat_completions",
+        temperature=0.1, thinking_mode="disabled")))
+    response = AgentLoop(db).handle_turn(ChatTurnRequest(
+        tenant_id=user.tenant_id, agent_id=agent.id, user_id=user.id, channel="wecom",
+        message="确认提交", session_id="quota", client_turn_id="quota-probe",
+    ))
+    assert response.runtime_error_code == "LLM_ERROR"
+    assert "额度" in response.reply and "追踪" in response.reply
+    assert "核对" not in response.reply and "diagnostics" not in response.reply
+    assert not db.exec(select(HarnessInvocationRecord)).first()

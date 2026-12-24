@@ -37,6 +37,7 @@ from app.channels.media import (
 from app.core.business_reply import business_progress_label
 from app.db import engine
 from app.db.models import ChannelBinding, utc_now
+from app.tools.wecom_stream_pages import stream_max_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +53,6 @@ WECOM_PROGRESS_FRAMES = ("📖", "📗", "📘", "📙", "📕")
 WECOM_PROCESSING_FRAMES = ("⏳", "⌛")
 # 企微单段流式正文预算由服务端环境配置，不能通过模型上下文 Token 预算修改。
 # 官方 SDK 的 content 上限为 20480 字节；未配置时保留存量 1800 字节预算。
-from app.tools.wecom_stream_pages import stream_max_bytes
 WECOM_STREAM_MAX_BYTES = stream_max_bytes()
 
 
@@ -445,7 +445,7 @@ class WeComStreamReply:
             "handoff_requested": ("status", "⏳ 转接人工处理…"),
             "awaiting_user": ("status", "📖 流程已暂停，等待补充信息"),
             "skill_completed": ("skill", "✅ 完成流程"),
-            "error_occurred": ("status", "❌ 流程未完成，正在整理结果…"),
+            "error_occurred": ("status", "正在核实本轮处理结果…"),
         }
         return fixed.get(event_type)
 
@@ -931,6 +931,20 @@ class WeComStreamManager:
         except Exception:
             logger.exception("企微断开超时告警失败 binding=%s", binding_id)
 
+    @staticmethod
+    async def _queue_receipt(client, frame, binding_id, event_id):
+        # 入站已持久化，提示失败不能触发重复入队，也不能占住 SDK 心跳线程。
+        try:
+            await asyncio.wait_for(
+                client.reply_stream(
+                    frame, f"staffdeck:{binding_id}:{event_id}:queue",
+                    "已收到这条消息，正在排队，将按顺序处理，无需重发。", finish=True,
+                ),
+                timeout=SEND_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.warning("企微排队回执未确认 binding=%s event=%s", binding_id, event_id)
+
     def _wire_client(self, binding_id: str, client, state: _StreamState, account_scope: str = "") -> None:
         def on_authenticated(*_args) -> None:
             self._set_connected(
@@ -990,6 +1004,12 @@ class WeComStreamManager:
                     delay = min(delay * 2, 1.0)
                 if result.disposition is StageDisposition.STAGED and result.event_pk:
                     state.queue.put_nowait(result.event_pk)
+                    if result.queued and state.loop and state.loop.is_running():
+                        state.loop.call_soon_threadsafe(
+                            lambda: state.loop.create_task(
+                                self._queue_receipt(client, frame, binding_id, inbound.event_id)
+                            )
+                        )
             except Exception:
                 logger.exception("企微入站消息入队失败 binding=%s", binding_id)
                 raise

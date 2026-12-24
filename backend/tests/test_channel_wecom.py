@@ -641,7 +641,8 @@ def test_wecom_retry_stops_after_failed_turn(monkeypatch, same_conversation) -> 
     assert len(RecordingAgentLoop.calls) == (1 if same_conversation else 2)
 
 
-def test_wecom_stale_processing_event_is_recovered() -> None:
+@pytest.mark.parametrize("late_expiry", [False, True])
+def test_wecom_stale_processing_event_is_recovered(late_expiry) -> None:
     engine = _test_engine()
     binding_id = _seed_wecom_binding(
         engine,
@@ -660,11 +661,19 @@ def test_wecom_stale_processing_event_is_recovered() -> None:
     with Session(engine) as db:
         event = db.get(ChannelInboundEvent, staged.event_pk)
         event.processor_run_id = "dead-process"
+        if late_expiry:
+            # 重启清扫时旧租约仍有效，过期后也必须在不重启服务的情况下恢复。
+            db.commit()
+            assert intake_module.sweep_stale_inbound_events(db_engine=engine) == 0
         event.processor_lease_expires_at = utc_now() - timedelta(seconds=1)
         db.add(event)
         db.commit()
 
-    assert intake_module.sweep_stale_inbound_events(db_engine=engine) == 1
+    if late_expiry:
+        intake_module.run_staged_inbound_daemon(once=True, db_engine=engine)
+        intake_module.run_staged_inbound_daemon(once=True, db_engine=engine)
+    else:
+        assert intake_module.sweep_stale_inbound_events(db_engine=engine) == 1
     assert len(RecordingAgentLoop.calls) == 1
     with Session(engine) as db:
         assert db.get(ChannelInboundEvent, staged.event_pk).status == "done"
@@ -2365,3 +2374,34 @@ def test_wecom_reconcile_counts_disconnect_from_observed_transition(monkeypatch)
         config = db.get(ChannelBinding, binding_id).config_json
         assert "disconnected_since" not in config
         assert "disconnect_alerted_at" not in config
+
+
+def test_queue_receipts_follow_durable_private_events_only():
+    """首条正在执行时，后续每条确认一次，重投不重复发。"""
+    from app.channels.adapters.wecom import _StreamState
+
+    engine = _test_engine()
+    binding = _seed_wecom_binding(
+        engine, identity_scope_key="corpA", config_json={"bot_id": "aib_bot1", "corp_id": "corpA"}
+    )
+    client = FakeWSClient()
+    state = _StreamState()
+    state.config_revision = 0
+    sent = []
+
+    async def record(frame, stream_id, content, *, finish):
+        sent.append((frame["body"]["msgid"], stream_id, content, finish))
+
+    async def exercise():
+        state.loop = asyncio.get_running_loop()
+        client.reply_stream = record
+        WeComStreamManager(db_engine=engine)._wire_client(binding, client, state, "corpA")
+        for key in ("d2", "d3", "d3", "d4", "d5"):
+            client.emit_local("message", _text_frame(msgid=key))
+        await asyncio.sleep(0.05)
+
+    asyncio.run(exercise())
+    assert [item[0] for item in sent] == ["d3", "d4", "d5"]
+    assert len({item[1] for item in sent}) == 3
+    assert all("无需重发" in item[2] and item[3] for item in sent)
+    assert state.queue.qsize() == 4

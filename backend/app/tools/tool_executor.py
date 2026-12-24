@@ -480,7 +480,7 @@ class ToolExecutor:
             )
             # 业务委托仅放入本次连接副本，发现凭据不参与业务执行。
             config = delegated_config(self.db, tool, config, trusted_context,
-                invocation_id, policy.timeout_seconds)
+                invocation_id, policy.timeout_seconds, source_file_id=arguments.get('sourceFileId'))
             if config.get("apps_mode") == "auto":
                 envelope = execute_mcp_tool_result(
                     config,

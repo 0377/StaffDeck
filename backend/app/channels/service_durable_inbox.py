@@ -24,6 +24,7 @@ class StageResult:
     disposition: StageDisposition
     event_pk: str | None = None
     error_code: str | None = None
+    queued: bool = False
 
     @property
     def should_ack(self) -> bool:

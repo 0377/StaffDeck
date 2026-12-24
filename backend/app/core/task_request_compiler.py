@@ -59,6 +59,8 @@ class TaskRequirement(BaseModel):
     kind: Literal["sop", "conversation"]
     goal: str
     execution_loop_id: str = ""
+    # 由服务端规划边界设置，单次试算不向模型恢复其他题的执行记录。
+    isolated_simulation: bool = Field(default=False, exclude=True)
     current_user_message: str = ""
     current_time: str = ""
     expected_slots: list[str] = Field(default_factory=list)

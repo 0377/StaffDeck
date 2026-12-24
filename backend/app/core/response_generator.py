@@ -4,6 +4,7 @@ import re
 from collections.abc import Iterator
 
 from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import select
 
 from app import paths
 from app.core.business_reply import (
@@ -18,7 +19,7 @@ from app.core.context_projection import (
     compact_knowledge_context,
     compact_response_step_result,
 )
-from app.db.models import ChatSession, ModelConfig, Skill
+from app.db.models import ChatSession, HarnessInvocationRecord, HarnessRunRecord, ModelConfig, Skill
 from app.knowledge.citations import knowledge_citations_from_results
 from app.llm import LLMClient
 from app.llm.stage_protocol import stage_payload, unified_system_prompt
@@ -66,6 +67,38 @@ def format_runtime_failure_reply(code: str | None) -> str:
     if code in {"HARNESS_TURN_CONFLICT", "HARNESS_SESSION_BUSY"}:
         return "上一条请求还在处理。请等处理结束后再发送。"
     return UNCONFIRMED_REPLY
+
+
+def turn_failure_reply(db, session, message_id, code, detail) -> str:
+    """只在本轮未发起工具调用时提示直接重试。无法核实或已有调用时保留结果未知。"""
+    fallback = format_runtime_failure_reply(code)
+    if not message_id or not session or session.channel != "wecom":
+        return fallback
+    if code in _STORAGE_ERRORS:
+        reason = _STORAGE_ERRORS[code] + "。请稍后重试。"
+    elif code in {"LLM_ERROR", "PROVIDER_ERROR", "MODEL_UPSTREAM_UNAVAILABLE"}:
+        if re.search(r"\b401008\b|额度已?耗尽|insufficient_quota", str(detail), re.I):
+            reason = "模型服务额度不足，本轮未完成。请联系管理员恢复额度后再试。"
+        else:
+            reason = "模型服务暂时未能完成本轮回答，请稍后重试。"
+    else:
+        return fallback
+    # 即使执行中断、结果尚未落库，已开始的调用也不能重放。旧轮次不影响本次判断。
+    try:
+        invoked = db.exec(
+            select(HarnessInvocationRecord.id)
+            .join(HarnessRunRecord, HarnessInvocationRecord.run_id == HarnessRunRecord.id)
+            .where(
+                HarnessRunRecord.session_id == session.id,
+                HarnessRunRecord.tenant_id == session.tenant_id,
+                HarnessRunRecord.source_turn_id == message_id,
+            ).limit(1)
+        ).first()
+    except SQLAlchemyError:
+        return fallback
+    if invoked:
+        return fallback
+    return f"{reason}（追踪号 {message_id[-8:]}）"
 
 
 def tool_failure_reply(tool_result: ToolResult) -> str:

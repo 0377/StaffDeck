@@ -7,7 +7,7 @@ from dataclasses import asdict
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlmodel import Session, select
+from sqlmodel import select
 
 from app.channels.adapters.base import ChannelInbound, ChannelInboundAttachment
 from app.channels.service_durable_inbox import StageDisposition, StageResult
@@ -117,6 +117,13 @@ def stage_wecom_inbound(
                 target_json=target,
                 status="received",
             )
+            # 只给同一私聊有积压的新消息发回执。重复投递仍由唯一键拦截。
+            from app.channels.wecom_reimbursement import pending_private_events
+
+            # 纯附件沿用批量收件回执，不能打断静默收件。
+            queued = bool(inbound.text and not inbound.is_group and db.exec(
+                pending_private_events(binding_id, inbound.from_user_id)
+            ).first())
             db.add(event)
             try:
                 db.commit()
@@ -131,6 +138,6 @@ def stage_wecom_inbound(
                 if existing:
                     return StageResult(StageDisposition.DUPLICATE, event_pk=existing.id)
                 return StageResult(StageDisposition.NACK, error_code="inbox_integrity_error")
-            return StageResult(StageDisposition.STAGED, event_pk=event.id)
+            return StageResult(StageDisposition.STAGED, event_pk=event.id, queued=queued)
     except SQLAlchemyError:
         return StageResult(StageDisposition.NACK, error_code="inbox_database_error")

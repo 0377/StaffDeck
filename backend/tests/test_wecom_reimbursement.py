@@ -162,6 +162,13 @@ def test_organize_checks_current_sandbox_when_there_are_no_chat_attachments(db, 
     ("command", "has_chat_attachments", "previous_command", "run_status", "expected_count"),
     [
         ("打包本批报销材料", True, None, "completed", 2),
+        ("三张凭证就是这一轮发来的，直接打包：XLSX 清单 + ZIP 含原图，以文件卡片交付", True, None, "completed", 2),
+        ("三张图再发一次，同一轮里核对→生成 XLSX 和 ZIP→立即发布成文件卡片", True, None, "completed", 2),
+        ("把五笔金额做成 XLSX 台账，放 outputs/ 并以文件卡片交付", True, None, "completed", 1),
+        ("没收到文件卡片。请用当前可用的方式把那份台账交付给我", True, None, "completed", 1),
+        ("请把核对好的台账以 XLSX 文件卡片发给我", True, None, "completed", 1),
+        ("不要发送台账，解释 XLSX 文件卡片怎么用", True, None, "completed", 0),
+        ("请把核对好的台账以 XLSX 文件卡片发给我", True, None, "failed", 0),
         ("整理报销材料：测试公司 202611", True, None, "completed", 2),
         ("整理报销材料：使用沙箱附件", False, None, "completed", 2),
         ("确认三点并继续", False, "整理报销材料：测试公司 202611", "completed", 2),
@@ -173,10 +180,12 @@ def test_stage_and_deliver_pair_only_to_verified_private_sender(
     db, monkeypatch, tmp_path, command, has_chat_attachments, previous_command,
     run_status, expected_count,
 ):
-    binding = ChannelBinding(id="b", tenant_id="org", channel="wecom", agent_id="finance",
+    from app.channels.wecom_reimbursement import FINANCE_AGENT_ID
+
+    binding = ChannelBinding(id="b", tenant_id="org", channel="wecom", agent_id=FINANCE_AGENT_ID,
                              name="Finance", status="active", config_revision=3,
                              external_account_key="account", config_json={"bot_id": "bot"})
-    session = ChatSession(id="s", tenant_id="org", channel="wecom", agent_id="finance",
+    session = ChatSession(id="s", tenant_id="org", channel="wecom", agent_id=FINANCE_AGENT_ID,
                           user_id="user-1", channel_binding_id="b", channel_account_key="account")
     db.add(binding)
     db.add(session)
@@ -210,7 +219,8 @@ def test_stage_and_deliver_pair_only_to_verified_private_sender(
     out = tmp_path / "outputs"
     out.mkdir()
     artifacts = []
-    for name in ("Report.xlsx", "Report.zip"):
+    names = ("Report.xlsx",) if "台账" in command else ("Report.xlsx", "Report.zip")
+    for name in names:
         (out / name).write_bytes(data)
         artifacts.append({"type": "workspace_file", "task_frame_id": "frame",
                           "path": "outputs/" + name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
@@ -277,7 +287,7 @@ def test_stage_and_deliver_pair_only_to_verified_private_sender(
         send_file(db, adapter, binding, session, deliveries[0])
     binding.config_revision = 4
     with pytest.raises(FileDeliveryRejected):
-        send_file(db, adapter, binding, session, deliveries[1])
+        send_file(db, adapter, binding, session, deliveries[-1])
 
 
 def test_wecom_uploads_chunks_and_sends_file_card(monkeypatch):

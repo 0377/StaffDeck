@@ -28,6 +28,7 @@ from app.core.human_handoff_service import HumanHandoffService
 from app.core.response_generator import (
     ResponseGenerator,
     format_runtime_failure_reply,
+    turn_failure_reply,
     public_error_detail,
     runtime_storage_error_code,
 )
@@ -78,9 +79,7 @@ from app.tools.tool_schema import ToolResult
 from staffdeck_harness.contracts.errors import EngineStoragePermissionDenied, EngineUnavailable
 from staffdeck_harness.public_output import (
     EXECUTION_FAILED,
-    EXECUTION_FAILURE,
     EXECUTION_START_FAILED,
-    START_FAILURE,
     assistant_output,
 )
 
@@ -284,7 +283,7 @@ class AgentLoop:
                 {"code": runtime_error_code, "message": detail},
             )
             self.db.commit()  # close() rolls back its caller transaction before releasing the lease
-            reply = format_runtime_failure_reply(runtime_error_code)
+            reply = turn_failure_reply(self.db, chat_session, user_message_id, runtime_error_code, exc)
         except Exception as exc:  # noqa: BLE001 - report any runtime failure through the turn boundary
             database_error = runtime_storage_error_code(exc)
             if database_error:
@@ -302,7 +301,10 @@ class AgentLoop:
             else:
                 runtime_error_code = EXECUTION_FAILED
                 logger.error("StaffDeck 执行失败 (%s)", type(exc).__name__)
-            reply = assistant_output(format_runtime_failure_reply(runtime_error_code), runtime_error_code)
+            reply = assistant_output(
+                turn_failure_reply(self.db, engine.session, engine.user_message_id, runtime_error_code, exc),
+                runtime_error_code,
+            )
             detail = public_error_detail(exc) if database_error else reply
             chat_session = engine.session
             user_message_id = engine.user_message_id

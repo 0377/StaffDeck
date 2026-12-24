@@ -54,6 +54,8 @@ from app.core.slash_commands import (
     resolve_capability,
     slash_command_message,
 )
+from app.core.response_generator import turn_failure_reply
+from app.core.simulation_context import ground_answer, simulation_facts
 from app.core.slot_hydration_policy import SlotHydrationPolicy
 from app.core.task_frame_store import (
     TaskFrameClaimConflict,
@@ -500,6 +502,17 @@ class TurnCoordinator:
 
         self._renew_session_lease()
         planner_state = self.store.planner_state(session)
+        facts = []
+        if (session.channel == "wecom" and request.interaction_mode == "normal"
+                and not (session.channel_target_json or {}).get("is_group")
+                and not self.slash_command and not request.attachments
+                and not session.active_skill_id and not request.context_injection):
+            facts = simulation_facts(request.message, conversation_context)
+        if facts:
+            # 仅裁剪本轮投影，不改会话存档；执行和汇总也不带入跨题召回的旧金额。
+            conversation_context = {"messages": [{"role": "user", "content": s} for s in facts]}
+            memory_context = []
+            planner_state = []
         team_context = request.team_context
         team: Team | None = None
         if request.interaction_mode == "team_tl" and session.team_id:
@@ -525,7 +538,9 @@ class TurnCoordinator:
         else:
             plan = self.planner.plan(
                 _turn_planner_message(request),
-                session,
+                session.model_copy(update={
+                    "pending_tasks_json": [], "slots_json": {}, "awaiting_input_json": {},
+                }) if facts else session,
                 routing_skills,
                 model_config,
                 deepcopy(conversation_context),
@@ -534,6 +549,7 @@ class TurnCoordinator:
                 interaction_mode=request.interaction_mode,
                 team_context=team_context,
             )
+        self._simulation_frame = ground_answer(plan, facts)
         ready_frame = next(
             (
                 item
@@ -909,7 +925,9 @@ class TurnCoordinator:
                 runtime_error_code, message = failure
                 reply = message if len(execution_results) == 1 else f"{reply}\n\n本次执行未完成。{message}".strip()
             elif len(execution_results) == 1:
-                reply = UNCONFIRMED_REPLY
+                reply = turn_failure_reply(
+                    self.db, session, user_message.id, runtime_error_code, execution_error.get("message")
+                )
             elif UNCONFIRMED_REPLY not in reply:
                 reply = f"{reply}\n\n{UNCONFIRMED_REPLY}".strip()
         reply = assistant_output(reply, runtime_error_code)
@@ -1131,6 +1149,7 @@ class TurnCoordinator:
             requirement = requirement.model_copy(update={
                 "execution_loop_id": agent_loop.id,
                 "current_user_message": request.message,
+                "isolated_simulation": bool(frame.task_id and frame.task_id == getattr(self, "_simulation_frame", None)),
             })
             self.store.save_requirement(
                 row,

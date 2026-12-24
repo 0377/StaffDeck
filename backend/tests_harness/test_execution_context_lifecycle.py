@@ -125,3 +125,25 @@ def test_checkpoint_receipts_are_json_serializable():
         ],
     )
     assert json.loads(json.dumps(cp))["capability_results"][0]["receipt"]["finished_at"]
+
+
+def test_simulation_ignores_warm_and_cold_history_but_keeps_explicit_recall():
+    """切换模拟题对本次模型输入生效，原对话仍可供之后点名回查。"""
+    proc = SimpleNamespace(context_sessions={})
+    first = context(requirement(loop="general", frame="f1", kind="conversation"))
+    original, _ = first.prepare(proc)
+    cp = first.complete(proc, original, TaskExecutionResult(
+        task_frame_id="f1", status="completed", reply_fragment="前题鼠标",
+    ), [])
+    current = requirement(loop="general", frame="f2", kind="conversation")
+    current.isolated_simulation = True
+    isolated = context(current, cp)
+    assert not isolated.prepare(SimpleNamespace(context_sessions={}))[1]
+    sid, recovery = isolated.prepare(proc)
+    assert sid != original and not recovery
+    cp = isolated.complete(proc, sid, TaskExecutionResult(
+        task_frame_id="f2", status="completed", reply_fragment="本题键盘",
+    ), [])
+    follow = context(requirement(loop="general", frame="f3", kind="conversation"), cp)
+    _, restored = follow.prepare(proc)
+    assert "前题鼠标" in restored and "本题键盘" in restored

@@ -72,6 +72,9 @@ class ExecutionContext:
             cp.get("context_revision")
             or hashlib.sha256(json.dumps(cp, sort_keys=True, default=str).encode()).hexdigest()
         )
+        # 构造工具宿主早于启动引擎，模拟题在此处就要隔离旧引用和执行证据。
+        if requirement.isolated_simulation:
+            cp = {**cp, "citations": [], "evidence_results": [], "capability_results": []}
         return cls(
             requirement,
             scope,
@@ -85,6 +88,10 @@ class ExecutionContext:
 
     def prepare(self, pooled) -> tuple[str, str]:
         cache = pooled.context_sessions
+        if self.requirement.isolated_simulation:
+            # 常驻引擎也保留历史。新建一次性会话，不恢复上一题的正文、工具回执或证据。
+            cache.pop(self.key, None)
+            return f"sd-loop-{self.key}-{uuid.uuid4().hex[:12]}", ""
         native = cache.get(self.key)
         warm = native is not None and native["revision"] == self.revision
         sid = native["session_id"] if warm else f"sd-loop-{self.key}-{uuid.uuid4().hex[:12]}"
@@ -148,7 +155,10 @@ class ExecutionContext:
             "artifacts": result.artifacts[-20:],
         }
         if pooled is not None:
-            if result.status in {"failed", "cancelled", "action_budget", "waiting_external_task"}:
+            # 检查点仍保留完整公开对话，后续显式点名旧题时从检查点恢复。
+            if self.requirement.isolated_simulation or result.status in {
+                "failed", "cancelled", "action_budget", "waiting_external_task",
+            }:
                 pooled.context_sessions.pop(self.key, None)
             else:
                 pooled.context_sessions[self.key] = {"session_id": sid, "revision": revision}

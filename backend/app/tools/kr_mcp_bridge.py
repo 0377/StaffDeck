@@ -66,7 +66,6 @@ _LEGACY_TOOL_ERROR_TYPES = {
     "401": "AUTHORIZATION_INVALID",
     "403": "PERMISSION_DENIED",
     "404": "RECORD_UNAVAILABLE",
-    "1030016007": "PAYEE_ROUTING_REQUIRED",
     "429": "RATE_LIMITED",
     # 申报权限拒绝及模板状态在旧版中台也有稳定业务码，可独立于分类字段识别。
     "1030030001": "PERMISSION_DENIED",
@@ -334,7 +333,7 @@ def prepare_ingress(db, binding, event, session, actor, inbound):
         "inboundEventId": event.id, "clientTurnId": inbound.event_id,
         "namespace": runtime_services(db).namespace,
     }
-    # 记录附件边界，下载失败或混发时不能误取之前的工作簿。
+    # 私聊原始附件数是申报和台账共同的入站边界，保留旧签名字段名供台账回溯。
     if stored.get("is_group") is False and stored.get("attachments"):
         db.info[ORIGIN_KEY]["ledgerAttachment"] = len(stored["attachments"])
 
@@ -354,6 +353,9 @@ def stamp_user_message(db, request, message):
         _deny()
     origin = {**origin, "userMessageId": message.id}
     attachments = getattr(request, "attachments", None) or []
+    # 仅签入本次渠道实际暂存的元数据。模型可读的预览、工作区路径和历史消息均不能补签。
+    if origin.get("ledgerAttachment"):
+        origin["submissionFiles"] = _submission_manifest(attachments, origin["ledgerAttachment"])
     if origin.get("ledgerAttachment") == 1 and len(attachments) == 1:
         item = attachments[0]
         if (item.filename.lower().endswith((".xls", ".xlsx")) and item.sha256
@@ -363,6 +365,22 @@ def stamp_user_message(db, request, message):
             )}
     message.metadata_json = {**(message.metadata_json or {}), ORIGIN_KEY: {"origin": origin, "proof": _proof(config, origin)}}
     db.add(message)
+
+
+def _submission_manifest(attachments, count):
+    """与 KR FileSource 对齐。下载不全或身份重复时整批停止，避免误选同名文件。"""
+    if not 0 < count <= 100 or len(attachments) != count:
+        return []
+    result = []
+    seen = set()
+    for item in attachments:
+        if (not item.id or len(item.id) > 128 or item.id in seen or not item.filename.strip()
+                or len(item.filename) > 255 or not 0 < item.size <= 16 * 1024 * 1024
+                or not re.fullmatch("[a-f0-9]{64}", item.sha256 or "") or getattr(item, "error", None)):
+            return []
+        seen.add(item.id)
+        result.append({key: getattr(item, key) for key in ("id", "filename", "size", "sha256", "content_type")})
+    return result
 
 
 def validate_origin(config, ctx, message, session, envelope, namespace):
@@ -476,6 +494,20 @@ def logistics_origin(event, origin, source_tool):
     return result
 
 
+def ops_origin(event, source_tool):
+    """仅给运维工具签发私聊来源。群消息、转述和附件不构成变更确认。"""
+    if not source_tool.startswith("ops_"):
+        return {}
+    inbound = (event.payload_json or {}).get("inbound") or {}
+    if inbound.get("is_group") is not False:
+        return {}
+    proof = {"tool": source_tool}
+    reply = re.fullmatch(r"确认执行[ \t]+([a-f0-9]{32})", (inbound.get("text") or "").strip())
+    if reply and not inbound.get("attachments"):
+        proof["confirmedPreview"] = reply[1]
+    return {"opsOrigin": proof}
+
+
 def ledger_origin(event, tool):
     """报销台账仅允许企微私聊。确认动作与整条真人回复一致，不接受引文、附件或模型参数。"""
     if tool not in {
@@ -565,7 +597,52 @@ def _stage_ledger(config, token, tool, content, timeout_seconds):
     raise BridgeError("KR_LEDGER_STAGE_FAILED", "暂存报销原表失败，未导入，请检查附件与导入授权。")
 
 
-def delegated_config(db, tool, connection, ctx, invocation_id, timeout_seconds):
+def _submission_sources(origin):
+    """只接受当前已验签消息，不沿用台账的跨轮查找策略。"""
+    files = origin.get("submissionFiles", [])
+    if origin.get("ledgerAttachment") and not files:
+        _deny("当前消息附件未完整登记，请检查文件大小和格式，再随本次申报重新发送。")
+    return [{key: item[key] for key in ("id", "filename", "size", "sha256")} for item in files]
+
+
+def _submission_upload(origin, source_file_id):
+    """模型参数只用于从已签名集合中选择，按本人身份重读，原件变化时不申请委托。"""
+    from app.session.attachment_store import read_staged_chat_attachment
+    from app.session.session_schema import ChatAttachmentRead
+
+    source = next((item for item in origin.get("submissionFiles", []) if item["id"] == source_file_id), None)
+    if not source:
+        _deny("所选附件不在本次可信来源中，请随申报消息重新发送。")
+    attachment = ChatAttachmentRead.model_validate(source)
+    content = read_staged_chat_attachment(
+        attachment, tenant_id=origin["tenantId"], user_id=origin["actorId"])
+    if not content or len(content) != source["size"] or hashlib.sha256(content).hexdigest() != source["sha256"]:
+        _deny("申报附件已失效或内容不一致，请重新发送原件。")
+    return {key: source[key] for key in ("id", "filename", "size", "sha256")}, content
+
+
+def _stage_submission(config, token, source, content, timeout_seconds):
+    """挂接与暂存必须共用同一份委托。只信任 KR 同源接口返回的完整来源回执。"""
+    import httpx
+
+    url = config["contextUrl"].rsplit("/", 1)[0] + "/transfer/stage"
+    try:
+        with httpx.Client(timeout=min(20.0, timeout_seconds), follow_redirects=False, trust_env=False) as client:
+            response = client.post(url, headers={"Authorization": "Bearer " + token},
+                data={"sourceFileId": source["id"]}, files={"file": ("source", content, "application/octet-stream")})
+        result = response.json() if response.status_code == 200 else {}
+        if response.status_code == 403 or result.get("code") in (403, 1030030001):
+            raise BridgeError(*_PUBLIC_TOOL_ERRORS["PERMISSION_DENIED"])
+        if result.get("code") == 0 and result.get("data") == source:
+            return
+    except BridgeError:
+        raise
+    except (httpx.HTTPError, ValueError, AttributeError):
+        raise BridgeError("KR_SUBMISSION_STAGE_FAILED", "申报附件传输失败，未执行挂接。") from None
+    raise BridgeError("KR_SUBMISSION_STAGE_FAILED", "申报附件暂存未确认，未执行挂接。")
+
+
+def delegated_config(db, tool, connection, ctx, invocation_id, timeout_seconds, *, source_file_id=None):
     """只替换本次调用的 Authorization；发现凭据和共享 MCPServer 配置保持原样。"""
     config = load_config()
     protected = is_fde_connection(connection)
@@ -603,20 +680,28 @@ def delegated_config(db, tool, connection, ctx, invocation_id, timeout_seconds):
         # 与执行器使用同一持久化源工具名，避免用可改显示名决定委托字段。
         tool_config = tool.config_json or {}
         source_name = str(tool_config.get("tool") or tool_config.get("tool_name") or "").strip()
-        logistics = logistics_origin(event, origin, source_name)
-        logistics.update(ledger_origin(event, source_name))
+        evidence = {**logistics_origin(event, origin, source_name), **ops_origin(event, source_name)}
+        evidence.update(ledger_origin(event, source_name))
     event_key = "sd_" + hashlib.sha256((origin["inboundEventId"] + "\n" + ctx.run_id + "\n" + invocation_id).encode()).hexdigest()
     body = {"clientId": config["clientId"], "corpId": origin["corpId"],
         "externalUserId": origin["externalUserId"], "bindingId": origin["bindingId"],
         "agentId": ctx.agent_id, "eventId": event_key, "sessionId": ctx.session_id,
         "runId": ctx.run_id, "inboundEventId": origin["inboundEventId"],
-        "userMessageId": message.id, "files": [], **logistics}
+        "userMessageId": message.id, "files": [], **evidence}
     content = None
     if source_name in ("reimbursement_preview", "reimbursement_import"):
         source, content = _ledger_upload(db, config, origin, message, source_name)
         body["files"] = [source]
+    elif source_name == "submission_source_files":
+        body["files"] = _submission_sources(origin)
+    elif source_name == "submission_attach_source":
+        # 挂接委托只携带本次选定的原件，不能借同一份令牌操作其余来源。
+        source, content = _submission_upload(origin, source_file_id)
+        body["files"] = [source]
     token = request_grant(config, body, timeout_seconds)
-    if content is not None:
+    if source_name == "submission_attach_source":
+        _stage_submission(config, token, source, content, timeout_seconds)
+    elif content is not None:
         _stage_ledger(config, token, source_name, content, timeout_seconds)
     # 不向日志输出来源正文、发送人、签名或令牌；关联键足以回查两侧审计。
     LOG.info("KR_MCP_DELEGATED invocation=%s source=%s agent=%s", invocation_id, event_key, ctx.agent_id)

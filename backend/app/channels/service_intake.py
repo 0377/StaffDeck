@@ -47,6 +47,7 @@ from app.db.models import (
     ChannelIdentity,
     ChannelInboundEvent,
     ChatSession,
+    HarnessSessionLeaseRecord,
     HarnessTurnRecord,
     HumanHandoffRequest,
     MemoryRecord,
@@ -448,10 +449,18 @@ def _turn_reply_exists(db: Session, binding: ChannelBinding, user_message: Messa
     return False
 
 
-def _stage_error_notice(db: Session, binding: ChannelBinding, chat_session: ChatSession) -> None:
+def _stage_error_notice(db: Session, binding: ChannelBinding, chat_session: ChatSession,
+                        event_id: str, exc: Exception) -> None:
     target = dict(chat_session.channel_target_json or {})
     if not _valid_notice_target(binding.channel, target):
         return
+    notice = ERROR_NOTICE_TEXT
+    if binding.channel == "wecom":
+        from app.core.response_generator import runtime_storage_error_code
+
+        # 入口异常未必有已持久化的消息，按入站事件追踪，不向用户透传异常文本。
+        reason = "任务存储繁忙" if runtime_storage_error_code(exc) else "消息处理异常"
+        notice = f"{reason}，本轮未完成。请联系管理员核实。（追踪号 {event_id[-8:]}）"
     db.add(
         ChannelDelivery(
             tenant_id=binding.tenant_id,
@@ -460,12 +469,21 @@ def _stage_error_notice(db: Session, binding: ChannelBinding, chat_session: Chat
             message_id=None,
             target_json=target,
             kind="error_notice",
-            text=ERROR_NOTICE_TEXT,
+            text=notice,
             status="pending",
             next_attempt_at=utc_now(),
             idempotency_key=new_id("chnotice"),
         )
     )
+
+
+def _session_is_busy(db, binding, session_id):
+    """入站租约与执行租约独立，不能根据收件失败推定模型已经退出。"""
+    return db.exec(select(HarnessSessionLeaseRecord.id).where(
+        HarnessSessionLeaseRecord.tenant_id == binding.tenant_id,
+        HarnessSessionLeaseRecord.session_id == session_id,
+        HarnessSessionLeaseRecord.lease_expires_at > utc_now(),
+    )).first() is not None
 
 
 def _stage_interrupted_notice(
@@ -489,7 +507,11 @@ def _stage_interrupted_notice(
             message_id=None,
             target_json=dict(target),
             kind="error_notice",
-            text=INTERRUPTED_NOTICE_TEXT,
+            text=(
+                "上一条消息仍在处理中，请等待处理结束，无需重发。"
+                if binding.channel == "wecom" and _session_is_busy(db, binding, session_id)
+                else INTERRUPTED_NOTICE_TEXT
+            ),
             status="pending",
             next_attempt_at=utc_now(),
             idempotency_key=idempotency_key,
@@ -1679,14 +1701,21 @@ def _process_inbound(
                 from app.channels.service_wecom_inbox import encode_wecom_replay_envelope
 
                 event.payload_json = encode_wecom_replay_envelope(inbound, account_scope=scope)
-            if finance_private and staged_event_pk:
+            # SDK 和轮询线程可能同时领取同一用户的消息，忙碌重排也必须保序。
+            if binding.channel == "wecom" and staged_event_pk and not inbound.is_group:
                 earlier = pending_private_events(binding.id, inbound.from_user_id).where(
                     ChannelInboundEvent.created_at < event.created_at,
                 )
                 if db.exec(earlier).first():
-                    # 后到的整理请求不可抢在尚未落库的附件前执行，由原收件队列重试。
+                    # 后到的追问或整理请求不能抢在前一题或附件之前执行。
                     _finish_owned_inbound(db, event_id, status="received", retry_after_seconds=1)
                     return False
+            if (binding.channel == "wecom" and staged_event_pk and event.error
+                    and _session_is_busy(db, binding, session_id)):
+                # 已告知用户排队，未释放前不再启动进度流或写 turn_rejected。
+                _finish_owned_inbound(db, event_id, status="received", error=event.error,
+                                      retry_after_seconds=5)
+                return False
             prepare_channel_execution(db, live_binding, event, chat_session, actor, inbound)
             from app.core.agent_loop import AgentLoop
 
@@ -1819,7 +1848,7 @@ def _process_inbound(
                     status="failed",
                     error=str(exc)[:500],
                 ):
-                    _stage_error_notice(db, binding, chat_session)
+                    _stage_error_notice(db, binding, chat_session, event_id, exc)
                     db.commit()
                 return False
             finally:
@@ -1869,7 +1898,8 @@ def _process_inbound(
                         binding,
                         str(inbound.external_conv_id or ""),
                         dict(event.target_json or {}),
-                        response_reply,
+                        ("上一条请求还在处理，本条已排队，将自动重试，无需重发。"
+                         if binding.channel == "wecom" else response_reply),
                         final_for_event=True,
                         idempotency_key=(
                             f"channel-runtime-conflict:{binding.id}:{event.event_id}"
@@ -2036,8 +2066,14 @@ def run_staged_inbound_daemon(
     db_engine=None,
 ) -> None:
     use_engine = db_engine or engine
+    next_recovery = 0.0
     while True:
         try:
+            # 启动清扫可能早于旧进程租约到期。复用同一套原子认领和回执检查，
+            # 只补扫企微，保留当前进程正在执行的轮次。
+            if time.monotonic() >= next_recovery:
+                next_recovery = time.monotonic() + 30
+                sweep_stale_inbound_events(db_engine=use_engine, wecom_only=True)
             with channel_session(use_engine) as db:
                 event_ids = db.exec(
                     select(ChannelInboundEvent.id)
@@ -2193,6 +2229,10 @@ def _recover_stale_durable_event(event_pk: str, *, db_engine=None) -> bool:
                     status="done",
                     processed=True,
                 )
+            elif binding.channel == "wecom" and _session_is_busy(db, binding, turn_message.session_id):
+                # 执行仍可能写回结果，交给下次清扫判定，不能将同一操作再次交给模型。
+                db.rollback()
+                _release_stale_event_claim(use_engine, event_pk)
             else:
                 if _finish_owned_inbound(
                     db,
@@ -2214,7 +2254,7 @@ def _recover_stale_durable_event(event_pk: str, *, db_engine=None) -> bool:
     return process_staged_inbound(event_pk, db_engine=use_engine)
 
 
-def sweep_stale_inbound_events(*, db_engine=None) -> int:
+def sweep_stale_inbound_events(*, db_engine=None, wecom_only: bool = False) -> int:
     """启动恢复:接管其他进程代次遗留的 processing 事件,返回重跑数。
 
     事件 payload 即原始帧,交给 process_inbound(其内部陈旧接管逻辑会删旧行重走)。
@@ -2223,8 +2263,11 @@ def sweep_stale_inbound_events(*, db_engine=None) -> int:
     run_id = current_processor_run_id()
     taken = 0
     with channel_session(use_engine) as db:
+        query = select(ChannelInboundEvent)
+        if wecom_only:
+            query = query.where(ChannelInboundEvent.channel == "wecom").limit(20)
         stale_rows = db.exec(
-            select(ChannelInboundEvent).where(
+            query.where(
                 ChannelInboundEvent.status == "processing",
                 or_(
                     ChannelInboundEvent.processor_run_id.is_(None),
