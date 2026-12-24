@@ -1165,7 +1165,8 @@ def test_guarded_sop_stops_after_ambiguous_write_without_trying_a_second_tool(db
     assert "可能已执行" in response.reply
 
 
-def test_wecom_simulation_changes_context_for_planner_and_general_loop(db, fake_model, monkeypatch):
+@pytest.mark.parametrize("channel", ["wecom", "public_api"])
+def test_wecom_simulation_changes_context_for_planner_and_general_loop(db, fake_model, monkeypatch, channel):
     """前题已进入常驻 Node 会话。核对规划与执行的真实模型请求，不依赖模拟模型做算术。"""
     from app.db.models import AgentEvent
 
@@ -1186,24 +1187,26 @@ def test_wecom_simulation_changes_context_for_planner_and_general_loop(db, fake_
     monkeypatch.setattr(model, "reply", answer)
     from app.db.models import ChannelBinding, ChatSession
 
-    # 渠道服务先创建企微会话，再将会话编号交给 AgentLoop。
-    session_id = "private-wecom"
+    # 两个入口都会先创建会话，公开 API 没有企微绑定。重复同一句追问必须只使用紧邻题面。
+    session_id = "simulation-" + channel
     db.add(ChannelBinding(id="bot", name="test", tenant_id=user.tenant_id, agent_id=agent.id,
                           channel="wecom", status="active", external_account_key="account"))
-    db.add(ChatSession(id=session_id, tenant_id=user.tenant_id, channel="wecom",
-                       channel_binding_id="bot", channel_account_key="account",
-                       channel_target_json={"to_user_id": "sender"},
+    db.add(ChatSession(id=session_id, tenant_id=user.tenant_id, channel=channel,
+                       channel_binding_id="bot" if channel == "wecom" else None,
+                       channel_account_key="account" if channel == "wecom" else None,
+                       channel_target_json={"to_user_id": "sender"} if channel == "wecom" else {},
                        user_id=user.id, agent_id=agent.id))
     db.commit()
     for index, text in enumerate([
         "新模拟松林，不操作。两张各185元。",
+        "又收到第一张的同一份PDF，合计多少？",
         "独立模拟梅林，不操作。两张各265元。",
         "又收到第一张的同一份PDF，合计多少？",
     ]):
         wire.clear()
         response = AgentLoop(db).handle_turn(ChatTurnRequest(
             tenant_id=user.tenant_id, agent_id=agent.id, user_id=user.id,
-            channel="wecom", message=text, session_id=session_id, client_turn_id=f"sim-{index}",
+            channel=channel, message=text, session_id=session_id, client_turn_id=f"sim-{index}",
         ))
         assert not response.runtime_error_code, response.reply
         session_id = response.session_id

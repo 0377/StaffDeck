@@ -503,7 +503,9 @@ class TurnCoordinator:
         self._renew_session_lease()
         planner_state = self.store.planner_state(session)
         facts = []
-        if (session.channel == "wecom" and request.interaction_mode == "normal"
+        # 公开 API 的连续对话和企微私聊共用规划器。两端都只向当前试算投影紧邻题面，
+        # 避免同一句追问从旧轮次召回上题的金额。群聊、附件、SOP 和注入上下文仍沿用原路径。
+        if (session.channel in {"wecom", "public_api"} and request.interaction_mode == "normal"
                 and not (session.channel_target_json or {}).get("is_group")
                 and not self.slash_command and not request.attachments
                 and not session.active_skill_id and not request.context_injection):
